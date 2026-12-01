@@ -1,0 +1,115 @@
+mode: paper
+data_dir: ./data
+log_level: INFO
+
+pairs:
+  - pair: btc_idr
+    timeframe: "15"
+    enabled: true
+    override: {}
+  - pair: eth_idr
+    timeframe: "60"
+    enabled: true
+    override:
+      risk_pct: 0.5
+
+scanner:
+  enabled: false
+  top_n: 10
+  min_volume_idr_24h: 1000000000
+  timeframe: "15"
+  refresh_minutes: 60
+  exclude_coins:
+    [usdt, usdc, usdp, usds, usde, usdd, usd1, dai, tusd, gusd, busd, fdusd,
+     pyusd, rlusd, frax, lusd, susd, eurt, eurs, eurc, aeur, xsgd, xidr,
+     idrt, idrx, bidr]
+  exclude_pairs: []
+
+smc:
+  swing_length: 50
+  internal_length: 5
+  eq_bars: 3
+  eq_threshold: 0.1
+  ob_volatility_source: atr
+  ob_mitigation: close
+  max_order_blocks: 100
+  confluence_filter: false
+  fvg_enabled: false
+  fvg_auto_threshold: true
+  fvg_extend_bars: 1
+  fvg_timeframe: null
+  mtf_levels_enabled: false
+  levels_tz_offset_hours: 7
+  strict_parity: true
+
+entry:
+  profiles: [mtf_confirm]
+  structure_level: internal
+  mtf_confirm_choch_window: 10
+  ob_retest_confirmation: bullish_close
+  higher_timeframe: null
+  filters:
+    require_swing_trend_bullish: false
+    require_discount_zone: false
+    require_unmitigated_fvg: false
+    fvg_max_distance_pct: 1.0
+    min_volume_quote: null
+    max_spread_pct: null
+    trading_hours_utc: null
+
+stop:
+  source: order_block
+  atr_buffer_k: 0.5
+  max_sl_pct: null
+
+trailing:
+  activation_r: 1.0
+  mode: structure
+  atr_k: 1.5
+  percent: 1.0
+
+exit:
+  on_bearish_swing_choch: false
+  time_stop_bars: null
+  take_profit_r: null
+
+risk:
+  risk_pct: 1.0
+  warn_above_pct: 5.0
+  max_open_positions: 3
+  max_total_exposure_pct: null
+  # Rugi hari ini (reset 00:00 WIB) menyentuh 3% ekuitas -> entry diblokir
+  # sampai hari berganti. Bertahan setelah restart (dimuat ulang dari DB).
+  daily_loss_limit_pct: 3.0
+  cooldown_after_losses: null
+  cooldown_minutes: 60
+  one_position_per_pair: true
+  # Guard pra-entry (null = nonaktif): spread bid-ask maksimal, dan
+  # likuiditas sisi jual dalam jendela depth_window_pct di atas ask
+  # terbaik harus >= min_depth_multiple x nilai order.
+  max_spread_pct: 1.0
+  min_depth_multiple: 3.0
+  depth_window_pct: 0.5
+
+execution:
+  order_type: limit
+  limit_timeout_sec: 30
+  limit_timeout_action: cancel_replace
+  max_replace_attempts: 3
+  # Hemat bandwidth: naikkan ke 15.0 / 60.0 (10 pair ~72 MB/hari vs ~215 MB),
+  # trade-off reaksi SL maksimal 15 dtk.
+  price_poll_interval_sec: 5.0
+  candle_poll_interval_sec: 20.0
+  recv_window_ms: 5000
+  deadman_switch_enabled: false
+  deadman_countdown_ms: 60000
+  heartbeat_interval_sec: 30
+  paper:
+    initial_balance_idr: 10000000
+    fee_pct_taker: 0.2
+    fee_pct_maker: 0.1
+    slippage_pct: 0.05
+
+telegram:
+  enabled: false
+  chat_id: null

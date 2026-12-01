@@ -1,0 +1,38 @@
+# Rahasia - jangan pernah commit kredensial
+.env
+.env.*
+*.env
+secrets/
+
+# Config lokal (berisi setelan pribadi; config.example.yaml yang di-commit)
+config/config.yaml
+
+# Data runtime bot (database, event log, hasil backtest)
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Cache alat pengembangan
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Artefak database/log tercecer
+*.db
+*.db-wal
+*.db-shm
+*.jsonl
+
+# Editor & OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db

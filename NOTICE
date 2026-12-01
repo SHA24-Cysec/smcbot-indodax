@@ -1,0 +1,21 @@
+NOTICE
+
+Proyek ini memuat port Python dari indikator Pine Script
+"Smart Money Concepts [LuxAlgo]".
+
+Karya asli: Smart Money Concepts [LuxAlgo]
+Pencipta: LuxAlgo (https://www.luxalgo.com/)
+Lisensi karya asli: Creative Commons Attribution-NonCommercial-ShareAlike 4.0
+International (CC BY-NC-SA 4.0)
+https://creativecommons.org/licenses/by-nc-sa/4.0/
+
+Port Python dalam direktori smcbot/smc/ adalah karya turunan dari indikator
+tersebut dan karenanya dirilis dengan lisensi yang sama, CC BY-NC-SA 4.0:
+- Atribusi kepada LuxAlgo wajib dipertahankan.
+- Penggunaan non-komersial saja.
+- Karya turunan harus dirilis dengan lisensi yang sama.
+
+Perubahan terhadap karya asli: logika indikator diport dari Pine Script ke
+Python (numpy/pandas), ditambah infrastruktur bot trading (eksekusi, risiko,
+penyimpanan data, dashboard) yang bukan bagian dari karya asli namun ikut
+dirilis di bawah lisensi yang sama sebagai satu kesatuan karya turunan.

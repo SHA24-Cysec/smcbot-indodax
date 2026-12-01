@@ -1,0 +1,138 @@
+# smcbot
+
+Bot trading spot Indodax multi-coin berbasis port Python dari indikator
+Pine Script "Smart Money Concepts [LuxAlgo]". Long-only, semua pair quote
+IDR, mode paper dan live memakai kode yang sama dengan data yang terpisah
+total.
+
+## Peringatan penting
+
+- Trading kripto berisiko tinggi. Bot ini tidak menjanjikan profit.
+- Indodax tidak menyediakan stop order sisi server lewat API. Stop loss
+  dikelola bot. Jika bot mati, posisi terbuka tidak terlindungi.
+- Deadman Switch resmi hanya membatalkan open order, tidak menjual posisi.
+- Hasil backtest tidak menjamin hasil nyata: overfitting, slippage di pair
+  illiquid, dan downtime bot adalah risiko nyata.
+- risk_pct bebas diatur tanpa batas atas. Nilai di atas 5% memicu peringatan
+  dan konfirmasi saat startup live, tetapi tanggung jawab tetap di pengguna.
+
+## Fitur
+
+- Port logika SMC LuxAlgo tanpa repaint (hanya candle tertutup): struktur
+  BOS/CHoCH swing dan internal, order block dengan filter volatilitas dan
+  mitigasi, EQH/EQL, zona premium/discount/equilibrium, fair value gap
+  (opsional), level MTF harian/mingguan/bulanan (opsional).
+- Strategi long-only dengan profil structure_break, ob_retest, mtf_confirm,
+  filter opsional, SL awal berbasis struktur dikurangi buffer ATR, trailing
+  breakeven termasuk fee lalu mode structure/atr/percent, SL hanya naik.
+- Risiko: sizing (ekuitas x risk_pct) / jarak SL dengan presisi pair dari
+  bursa, batasan opsional (maks posisi, eksposur, loss harian, cooldown),
+  kill switch pause/flatten.
+- Eksekusi paper identik live: fill disimulasikan VWAP dari orderbook nyata
+  plus slippage dan fee. Live memakai limit dengan timeout cancel/replace
+  atau market, idempotensi client_order_id, reconcile saat startup,
+  watchdog heartbeat, Deadman Switch opsional, Telegram opsional.
+- Multi pair async dengan state per pair, circuit breaker, retry backoff.
+- Scanner multi coin otomatis opsional: memilih top N pair IDR berdasarkan
+  volume 24 jam, stablecoin dikecualikan, pemindaian ulang berkala, pair
+  dengan posisi terbuka tidak pernah dilepas.
+- Penyimpanan SQLite WAL dan JSONL terpisah total antara paper dan live,
+  event terstruktur dengan redaksi secret, statistik win rate, profit
+  factor, expectancy, max drawdown, PnL per pair.
+- Dashboard terminal Textual adaptif, hanya baca, banner merah permanen di
+  mode live, crash dashboard tidak mematikan bot.
+- Backtest memakai engine, strategi, risiko, dan position manager yang sama
+  dengan live, urutan intrabar konservatif (SL dianggap kena lebih dulu);
+  `--pair` menerima pair mana pun di bursa walau tidak ada di config.
+- Batas rugi harian (`risk.daily_loss_limit_pct`): entry baru berhenti saat
+  rugi hari ini (reset 00:00 WIB) menyentuh ambang, bertahan setelah restart.
+- Guard pra-entry spread dan kedalaman orderbook (`risk.max_spread_pct`,
+  `risk.min_depth_multiple`): entry dibatalkan di pasar tipis atau spread
+  lebar, gagal ambil orderbook berarti batal entry.
+
+## Instalasi
+
+```
+pip install -r requirements.txt
+cp config/config.example.yaml config/config.yaml
+```
+
+Sunting `config/config.yaml` sesuai kebutuhan. Semua opsi beserta nilai
+default ada di `config/config.example.yaml`. Konfigurasi divalidasi ketat
+saat startup; kunci yang tidak dikenal langsung ditolak.
+
+## Menjalankan
+
+Paper (default, tanpa kredensial):
+
+```
+python -m smcbot --config config/config.yaml
+```
+
+Validasi config dan pair tanpa trading:
+
+```
+python -m smcbot --check
+```
+
+Backtest:
+
+```
+python -m smcbot --backtest --pair btc_idr --days 30
+```
+
+Live, butuh flag eksplisit dan konfirmasi ketik manual:
+
+```
+python -m smcbot --mode live --config config/config.yaml
+```
+
+Dashboard tampil otomatis di terminal interaktif; tambah `--headless` untuk
+mematikannya. Detail operasional, tombol dashboard, kontrol sinyal, dan
+prosedur live ada di `docs/runbook.md`. Hasil verifikasi dokumentasi API
+Indodax (endpoint, signing, rate limit, tanggal verifikasi) ada di
+`docs/exchange-notes.md`.
+
+## Kredensial
+
+Hanya lewat environment variable `INDODAX_API_KEY` dan `INDODAX_API_SECRET`,
+atau file .env berizin 0600 di luar repo yang ditunjuk lewat
+`SMCBOT_ENV_FILE`. Token Telegram lewat `TELEGRAM_BOT_TOKEN`. Jangan pernah
+menaruh secret di dalam repo. Gunakan API key dengan izin view dan trade
+saja, tanpa withdraw, dan aktifkan IP whitelist jika tersedia.
+
+## Struktur data
+
+`data/paper/` dan `data/live/` masing-masing berisi `bot.db` (SQLite WAL)
+dan `events.jsonl`. Database menyimpan mode di tabel meta dan menolak dibuka
+oleh mode lain. Hasil backtest di `data/backtest/runs/<timestamp>-<pair>/`.
+Akar data bisa dipindah lewat `data_dir` di config atau `SMCBOT_DATA_DIR`.
+
+## Pengembangan
+
+```
+pip install -r requirements.txt
+ruff check .
+pytest
+pip-audit -r requirements.txt --disable-pip --no-deps
+```
+
+Tes mencakup paritas SMC terhadap fixture golden, no-lookahead, strategi,
+risiko, posisi, eksekusi, store, backtest, dashboard, dan tes isolasi
+arsitektur (smc murni tanpa I/O, dashboard tanpa impor eksekusi, path DB
+hanya dari satu fungsi).
+
+## Lisensi dan atribusi
+
+Indikator asli "Smart Money Concepts [LuxAlgo]" adalah karya LuxAlgo
+(https://www.luxalgo.com/) dengan lisensi Creative Commons
+Attribution-NonCommercial-ShareAlike 4.0 International (CC BY-NC-SA 4.0).
+
+Proyek ini adalah karya turunan dari indikator tersebut dan dirilis dengan
+lisensi yang sama, CC BY-NC-SA 4.0:
+
+- Atribusi: LuxAlgo sebagai pencipta indikator asli.
+- Non-komersial: dilarang dipakai untuk tujuan komersial.
+- ShareAlike: karya turunan wajib memakai lisensi yang sama.
+
+Teks lengkap ada di file `LICENSE`, rincian atribusi di file `NOTICE`.
