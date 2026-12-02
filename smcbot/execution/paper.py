@@ -50,7 +50,7 @@ class PaperExecution:
 
     async def _book_price(self, info: PairInfo, quantity: float, side: str) -> float | None:
         try:
-            depth = await self._public.depth(info.id)
+            depth = await self._public.depth(info.symbol)
             levels = _parse_depth_side(depth["sell"] if side == "buy" else depth["buy"])
             price = vwap_for_quantity(levels, quantity)
             if price is not None:

@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import math
 import time
 
@@ -12,6 +13,7 @@ from smcbot.strategy.model import Candle, CostContext
 from smcbot.strategy.profiles import StrategyEngine
 
 WARMUP_BARS = 300
+WARMUP_RETRY_SEC = 30.0
 
 
 class CandleCloseDetector:
@@ -47,6 +49,7 @@ class PairWorker:
         heartbeat,
         exec_settings,
         state,
+        entry_slots,
         mode: str,
     ):
         self.params = params
@@ -61,6 +64,7 @@ class PairWorker:
         self.heartbeat = heartbeat
         self.exec_settings = exec_settings
         self.state = state
+        self.entry_slots = entry_slots
         self.mode = mode
         self.strategy = StrategyEngine(params.entry, params.stop)
         self.tf_seconds = tf_to_seconds(params.timeframe)
@@ -81,11 +85,22 @@ class PairWorker:
         rows = await fetch_candles_chunked(
             self.public, self.info.symbol, self.params.timeframe, start, now, self.tf_seconds
         )
+        selesai = self.detector.last_time
         closed = self.detector.extract_closed(rows, now)
         for row in closed:
-            self.engine.process_bar(
-                row["time"], row["open"], row["high"], row["low"], row["close"], row["volume"]
-            )
+            try:
+                self.engine.process_bar(
+                    row["time"],
+                    row["open"],
+                    row["high"],
+                    row["low"],
+                    row["close"],
+                    row["volume"],
+                )
+            except Exception:
+                self.detector.last_time = selesai
+                raise
+            selesai = row["time"]
         minimum = max(self.engine.swing_length, 200) + 10
         if self.engine.bar_count < minimum:
             self.logger.log(
@@ -126,14 +141,41 @@ class PairWorker:
         snapshot.trailing_active = position.trailing_active
 
     def adopt_open_positions(self) -> None:
-        for row in self.repo.fetch_open_positions():
-            if row["pair"] == self.params.pair:
-                self._restore_position(row)
-                break
+        kandidat = [
+            row for row in self.repo.fetch_open_positions() if row["pair"] == self.params.pair
+        ]
+        if not kandidat:
+            return
+        self._restore_position(kandidat[0])
+        if len(kandidat) > 1:
+            self.logger.log(
+                "RECONCILE",
+                {
+                    "aksi": "posisi_ganda_tidak_diadopsi",
+                    "diadopsi": kandidat[0]["position_id"],
+                    "lainnya": [row["position_id"] for row in kandidat[1:]],
+                },
+                level="ERROR",
+                pair=self.params.pair,
+            )
 
     async def run(self, stop_event: asyncio.Event) -> None:
-        await self.warmup()
         self.adopt_open_positions()
+        while not stop_event.is_set():
+            try:
+                await self.warmup()
+                break
+            except Exception as exc:
+                self.logger.log(
+                    "API_ERROR",
+                    {"error": str(exc), "worker": self.params.pair, "tahap": "warmup"},
+                    level="ERROR",
+                    pair=self.params.pair,
+                )
+                with contextlib.suppress(Exception):
+                    await self._poll_price()
+                self.heartbeat.beat(self.params.pair)
+                await self._sleep(stop_event, WARMUP_RETRY_SEC)
         next_tick = 0.0
         next_candle = 0.0
         while not stop_event.is_set():
@@ -206,11 +248,17 @@ class PairWorker:
             last_known + 1,
             now,
         )
+        selesai = self.detector.last_time
         for row in self.detector.extract_closed(rows, now):
             candle = Candle(
                 row["time"], row["open"], row["high"], row["low"], row["close"], row["volume"]
             )
-            await self._on_closed_candle(candle)
+            try:
+                await self._on_closed_candle(candle)
+            except Exception:
+                self.detector.last_time = selesai
+                raise
+            selesai = row["time"]
 
     async def _on_closed_candle(self, candle: Candle) -> None:
         update = self.engine.process_bar(
@@ -283,7 +331,7 @@ class PairWorker:
         from smcbot.risk.guards import DepthInvalid, periksa_guard_entry
 
         try:
-            depth = await self.public.depth(self.info.id)
+            depth = await self.public.depth(self.info.symbol)
             hasil = periksa_guard_entry(depth, order_value_idr, risk)
         except DepthInvalid as exc:
             self.logger.log(
@@ -311,146 +359,169 @@ class PairWorker:
         return True
 
     async def _open_position(self, signal) -> None:
-        balance = await self.execution.get_balance_idr()
-        open_rows = self.repo.fetch_open_positions()
-        open_summary = [
-            (row["pair"], float(row["quantity"]) * float(row["entry_price"]))
-            for row in open_rows
-        ]
-        equity = self.state.equity_idr or balance
-        allowed, reason = self.limits.check_entry(
-            self.params.pair, int(time.time()), open_summary, equity
-        )
-        if not allowed:
-            self.logger.log(
-                "RISK_BLOCK", {"alasan": reason}, level="INFO", pair=self.params.pair
+        slots = self.entry_slots
+        async with slots.lock:
+            balance = await self.execution.get_balance_idr()
+            open_rows = self.repo.fetch_open_positions()
+            open_summary = [
+                (row["pair"], float(row["quantity"]) * float(row["entry_price"]))
+                for row in open_rows
+            ]
+            open_summary.extend(slots.ringkas())
+            equity = self.state.equity_idr or balance
+            allowed, reason = self.limits.check_entry(
+                self.params.pair, int(time.time()), open_summary, equity
             )
-            return
+            if not allowed:
+                self.logger.log(
+                    "RISK_BLOCK", {"alasan": reason}, level="INFO", pair=self.params.pair
+                )
+                return
+            try:
+                sizing = compute_position_size(
+                    equity=equity if equity > 0 else balance,
+                    risk_pct=self.params.risk_pct,
+                    entry_price=signal.entry_price,
+                    stop_price=signal.stop_price,
+                    balance_quote=balance,
+                    qty_increment=self.info.quantity_increment,
+                    min_qty=self.info.trade_min_traded_currency,
+                    min_quote=self.info.trade_min_base_currency,
+                    fee_buy_pct=self.info.trade_fee_percent_taker,
+                )
+            except SizingRejected as exc:
+                self.logger.log(
+                    "RISK_BLOCK",
+                    {"alasan": exc.reason},
+                    level="INFO",
+                    pair=self.params.pair,
+                )
+                return
+            slots.isi(self.params.pair, sizing.quote_cost)
         try:
-            sizing = compute_position_size(
-                equity=equity if equity > 0 else balance,
-                risk_pct=self.params.risk_pct,
-                entry_price=signal.entry_price,
-                stop_price=signal.stop_price,
-                balance_quote=balance,
-                qty_increment=self.info.quantity_increment,
-                min_qty=self.info.trade_min_traded_currency,
-                min_quote=self.info.trade_min_base_currency,
-                fee_buy_pct=self.info.trade_fee_percent_taker,
-            )
-        except SizingRejected as exc:
-            self.logger.log(
-                "RISK_BLOCK", {"alasan": exc.reason}, level="INFO", pair=self.params.pair
-            )
-            return
-        if not await self._lolos_guard_entry(sizing.quantity * signal.entry_price):
-            return
-        if sizing.capped_by_balance:
-            self.logger.log(
-                "RISK_BLOCK",
-                {
-                    "alasan": "risiko_efektif_diturunkan_ke_saldo",
-                    "risk_target": sizing.risk_amount_target,
-                    "risk_efektif": sizing.risk_amount_effective,
-                },
-                level="WARNING",
-                pair=self.params.pair,
-            )
-        self._trade_seq += 1
-        position_id = f"{self.mode[0]}-{self.params.pair}-{int(time.time())}-{self._trade_seq}"
-        client_order_id = f"smc-{position_id[-28:]}"
-        order_pk = self.repo.insert_order(
-            position_id,
-            self.params.pair,
-            client_order_id,
-            "buy",
-            self.exec_settings.order_type,
-            signal.entry_price,
-            sizing.quantity,
-            sizing.quote_cost,
-            "sent",
-        )
-        self.logger.log(
-            "ORDER_SENT",
-            {
-                "side": "buy",
-                "qty": sizing.quantity,
-                "harga_acuan": signal.entry_price,
-                "client_order_id": client_order_id,
-            },
-            pair=self.params.pair,
-            position_id=position_id,
-        )
-        outcome = await self.execution.buy(
-            self.info, sizing.quantity, signal.entry_price, client_order_id
-        )
-        if outcome.status not in (STATUS_FILLED, STATUS_PARTIAL) or outcome.filled_qty <= 0:
-            self.repo.update_order(order_pk, outcome.status, outcome.exchange_order_id)
-            self.logger.log(
-                "ORDER_REJECTED",
-                {"alasan": outcome.reason, "status": outcome.status},
-                level="WARNING",
-                pair=self.params.pair,
-                position_id=position_id,
-            )
-            return
-        self.repo.update_order(order_pk, outcome.status, outcome.exchange_order_id)
-        self.repo.insert_fill(
-            order_pk,
-            position_id,
-            self.params.pair,
-            outcome.avg_price,
-            outcome.filled_qty,
-            outcome.fee_quote,
-        )
-        self.entry_cost_quote = outcome.quote_amount + outcome.fee_quote
-        position = Position(
-            position_id=position_id,
-            pair=self.params.pair,
-            entry_price=outcome.avg_price,
-            quantity=outcome.filled_qty,
-            stop_price=signal.stop_price,
-            initial_stop=signal.stop_price,
-            opened_at=signal.bar_time,
-            fee_buy_pct=self.info.trade_fee_percent_taker,
-            fee_sell_pct=self.info.trade_fee_percent_taker,
-            profile=signal.profile,
-        )
-        self.tracker = PositionTracker(position, self.params.trailing, self.params.exit)
-        self.repo.insert_position(
-            position_id,
-            self.params.pair,
-            outcome.avg_price,
-            outcome.filled_qty,
-            self.entry_cost_quote,
-            signal.stop_price,
-            position.r_distance,
-        )
-        self.logger.log(
-            "ORDER_FILLED",
-            {
-                "side": "buy",
-                "qty": outcome.filled_qty,
-                "harga": outcome.avg_price,
-                "fee": outcome.fee_quote,
-                "status": outcome.status,
-            },
-            pair=self.params.pair,
-            position_id=position_id,
-        )
-        self.logger.log(
-            "SL_SET",
-            {"stop": signal.stop_price, "r": position.r_distance},
-            pair=self.params.pair,
-            position_id=position_id,
-        )
-        snapshot = self.pair_state()
-        snapshot.position_id = position_id
-        snapshot.position_entry = outcome.avg_price
-        snapshot.position_sl = signal.stop_price
-        snapshot.position_qty = outcome.filled_qty
-        snapshot.position_r = 0.0
-        snapshot.trailing_active = False
+                if not await self._lolos_guard_entry(sizing.quantity * signal.entry_price):
+                    return
+                if sizing.capped_by_balance:
+                    self.logger.log(
+                        "RISK_BLOCK",
+                        {
+                            "alasan": "risiko_efektif_diturunkan_ke_saldo",
+                            "risk_target": sizing.risk_amount_target,
+                            "risk_efektif": sizing.risk_amount_effective,
+                        },
+                        level="WARNING",
+                        pair=self.params.pair,
+                    )
+                self._trade_seq += 1
+                position_id = (
+                    f"{self.mode[0]}-{self.params.pair}-{int(time.time())}-{self._trade_seq}"
+                )
+                client_order_id = f"smc-{position_id[-28:]}"
+                order_pk = self.repo.insert_order(
+                    position_id,
+                    self.params.pair,
+                    client_order_id,
+                    "buy",
+                    self.exec_settings.order_type,
+                    signal.entry_price,
+                    sizing.quantity,
+                    sizing.quote_cost,
+                    "sent",
+                )
+                self.logger.log(
+                    "ORDER_SENT",
+                    {
+                        "side": "buy",
+                        "qty": sizing.quantity,
+                        "harga_acuan": signal.entry_price,
+                        "client_order_id": client_order_id,
+                    },
+                    pair=self.params.pair,
+                    position_id=position_id,
+                )
+                try:
+                    outcome = await self.execution.buy(
+                        self.info, sizing.quantity, signal.entry_price, client_order_id
+                    )
+                except Exception as exc:
+                    self.repo.update_order(order_pk, "unknown", None)
+                    self.logger.log(
+                        "ORDER_REJECTED",
+                        {"alasan": str(exc), "aksi": "entry_gagal", "status": "exception"},
+                        level="ERROR",
+                        pair=self.params.pair,
+                        position_id=position_id,
+                    )
+                    return
+                if outcome.status not in (STATUS_FILLED, STATUS_PARTIAL) or outcome.filled_qty <= 0:
+                    self.repo.update_order(order_pk, outcome.status, outcome.exchange_order_id)
+                    self.logger.log(
+                        "ORDER_REJECTED",
+                        {"alasan": outcome.reason, "status": outcome.status},
+                        level="WARNING",
+                        pair=self.params.pair,
+                        position_id=position_id,
+                    )
+                    return
+                self.repo.update_order(order_pk, outcome.status, outcome.exchange_order_id)
+                self.repo.insert_fill(
+                    order_pk,
+                    position_id,
+                    self.params.pair,
+                    outcome.avg_price,
+                    outcome.filled_qty,
+                    outcome.fee_quote,
+                )
+                self.entry_cost_quote = outcome.quote_amount + outcome.fee_quote
+                position = Position(
+                    position_id=position_id,
+                    pair=self.params.pair,
+                    entry_price=outcome.avg_price,
+                    quantity=outcome.filled_qty,
+                    stop_price=signal.stop_price,
+                    initial_stop=signal.stop_price,
+                    opened_at=signal.bar_time,
+                    fee_buy_pct=self.info.trade_fee_percent_taker,
+                    fee_sell_pct=self.info.trade_fee_percent_taker,
+                    profile=signal.profile,
+                )
+                self.tracker = PositionTracker(position, self.params.trailing, self.params.exit)
+                self.repo.insert_position(
+                    position_id,
+                    self.params.pair,
+                    outcome.avg_price,
+                    outcome.filled_qty,
+                    self.entry_cost_quote,
+                    signal.stop_price,
+                    position.r_distance,
+                )
+                self.logger.log(
+                    "ORDER_FILLED",
+                    {
+                        "side": "buy",
+                        "qty": outcome.filled_qty,
+                        "harga": outcome.avg_price,
+                        "fee": outcome.fee_quote,
+                        "status": outcome.status,
+                    },
+                    pair=self.params.pair,
+                    position_id=position_id,
+                )
+                self.logger.log(
+                    "SL_SET",
+                    {"stop": signal.stop_price, "r": position.r_distance},
+                    pair=self.params.pair,
+                    position_id=position_id,
+                )
+                snapshot = self.pair_state()
+                snapshot.position_id = position_id
+                snapshot.position_entry = outcome.avg_price
+                snapshot.position_sl = signal.stop_price
+                snapshot.position_qty = outcome.filled_qty
+                snapshot.position_r = 0.0
+                snapshot.trailing_active = False
+        finally:
+            slots.lepas(self.params.pair)
 
     async def _handle_action(self, action, reference_price: float) -> None:
         if self.tracker is None:
@@ -502,9 +573,21 @@ class PairWorker:
             pair=self.params.pair,
             position_id=position.position_id,
         )
-        outcome = await self.execution.sell(
-            self.info, position.quantity, reference_price, client_order_id
-        )
+        try:
+            outcome = await self.execution.sell(
+                self.info, position.quantity, reference_price, client_order_id
+            )
+        except Exception as exc:
+            self.repo.update_order(order_pk, "unknown", None)
+            self.logger.log(
+                "ORDER_REJECTED",
+                {"alasan": str(exc), "aksi": "exit_gagal", "status": "exception"},
+                level="ERROR",
+                pair=self.params.pair,
+                position_id=position.position_id,
+            )
+            self.tracker.closed = False
+            return
         if outcome.status not in (STATUS_FILLED, STATUS_PARTIAL) or outcome.filled_qty <= 0:
             self.repo.update_order(order_pk, outcome.status, outcome.exchange_order_id)
             self.logger.log(

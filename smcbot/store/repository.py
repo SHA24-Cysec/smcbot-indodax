@@ -150,7 +150,7 @@ class Repository:
         )
 
     def close_position(
-        self, position_id: str, close_reason: str, realized_pnl: float
+        self, position_id: str, close_reason: str, realized_pnl: float | None
     ) -> None:
         self._conn.execute(
             "UPDATE positions SET status = 'closed', closed_at_utc = ?, close_reason = ?, "

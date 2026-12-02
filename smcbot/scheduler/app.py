@@ -15,9 +15,9 @@ from smcbot.execution.reconcile import reconcile_startup
 from smcbot.execution.watchdog import Heartbeat, deadman_loop, watchdog_loop
 from smcbot.notify.telegram import TelegramNotifier
 from smcbot.risk.kill_switch import KillSwitch
-from smcbot.risk.limits import RiskLimits
+from smcbot.risk.limits import RiskLimits, day_key_wib
 from smcbot.scheduler.loop import PairWorker
-from smcbot.scheduler.state import BotState
+from smcbot.scheduler.state import BotState, EntrySlots
 from smcbot.settings.loader import Credentials
 from smcbot.settings.resolve import effective_pair_params, smc_engine_kwargs
 from smcbot.settings.schema import AppSettings, PairSettings
@@ -54,9 +54,12 @@ class BotApp:
         self.registry: PairRegistry | None = None
         self.limits: RiskLimits | None = None
         self.workers: dict[str, PairWorker] = {}
+        self.pair_configs: dict[str, PairSettings] = {}
         self.worker_stops: dict[str, asyncio.Event] = {}
         self.worker_tasks: dict[str, asyncio.Task] = {}
         self.manual_pairs: set[str] = set()
+        self.entry_slots = EntrySlots()
+        self._hari_pnl = day_key_wib(int(self.state.started_at))
 
     def _pairs_aktif(self) -> list[str]:
         return sorted(self.workers)
@@ -83,9 +86,11 @@ class BotApp:
             heartbeat=self.heartbeat,
             exec_settings=self.settings.execution,
             state=self.state,
+            entry_slots=self.entry_slots,
             mode=self.settings.mode,
         )
         self.workers[pair_cfg.pair] = worker
+        self.pair_configs[pair_cfg.pair] = pair_cfg
         self.worker_stops[pair_cfg.pair] = asyncio.Event()
         return worker
 
@@ -111,7 +116,9 @@ class BotApp:
         self.heartbeat.remove(pair)
         masih_ada = any(r["pair"] == pair for r in self.repo.fetch_open_positions())
         if masih_ada:
-            cfg = PairSettings(pair=pair, timeframe=self._timeframe_default())
+            cfg = self.pair_configs.get(pair) or PairSettings(
+                pair=pair, timeframe=self._timeframe_default()
+            )
             self._buat_worker(cfg)
             self._mulai_worker(pair)
             self.logger.log(
@@ -286,6 +293,7 @@ class BotApp:
                 self.state.balance_idr = balance
                 self.state.equity_idr = balance + position_value
                 self.state.push_equity(time.time(), self.state.equity_idr)
+                self._reset_pnl_harian()
                 self.repo.insert_equity_snapshot(
                     self.state.equity_idr, balance, position_value
                 )
@@ -297,6 +305,12 @@ class BotApp:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=60.0)
             except TimeoutError:
                 continue
+
+    def _reset_pnl_harian(self) -> None:
+        hari = day_key_wib(int(time.time()))
+        if hari != self._hari_pnl:
+            self._hari_pnl = hari
+            self.state.pnl_today = 0.0
 
     async def _scanner_loop(self) -> None:
         scanner = self.settings.scanner

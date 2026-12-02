@@ -1,5 +1,21 @@
+import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+
+
+class EntrySlots:
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.items: dict[str, float] = {}
+
+    def isi(self, pair: str, nilai: float) -> None:
+        self.items[pair] = nilai
+
+    def lepas(self, pair: str) -> None:
+        self.items.pop(pair, None)
+
+    def ringkas(self) -> list[tuple[str, float]]:
+        return list(self.items.items())
 
 
 @dataclass

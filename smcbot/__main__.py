@@ -4,6 +4,8 @@ import json
 import sys
 from pathlib import Path
 
+from pydantic import ValidationError
+
 from smcbot import __version__
 from smcbot.events.logger import EventLogger, redact
 from smcbot.exchange.pairs import PairRegistry
@@ -204,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
     try:
         settings = load_settings(Path(args.config), mode_override=args.mode)
-    except (ConfigError, Exception) as exc:
+    except (ConfigError, ValidationError) as exc:
         print(f"Config tidak valid: {exc}", file=sys.stderr)
         return 2
     if args.backtest:

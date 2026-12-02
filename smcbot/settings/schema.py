@@ -50,7 +50,7 @@ class SmcSettings(StrictModel):
     fvg_enabled: bool = False
     fvg_auto_threshold: bool = True
     fvg_extend_bars: int = Field(default=1, ge=0, le=500)
-    fvg_timeframe: str | None = None
+    fvg_timeframe: Literal["1", "5", "15", "30", "60", "240", "1D"] | None = None
     mtf_levels_enabled: bool = False
     levels_tz_offset_hours: int = Field(default=7, ge=-12, le=14)
     strict_parity: bool = True

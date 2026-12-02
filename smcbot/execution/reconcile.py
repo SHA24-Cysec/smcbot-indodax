@@ -1,3 +1,21 @@
+PREFIX_BOT = ("smc-", "smx-")
+
+
+def _milik_bot(order: dict) -> bool:
+    client_order_id = order.get("client_order_id")
+    return isinstance(client_order_id, str) and client_order_id.startswith(PREFIX_BOT)
+
+
+async def _batalkan(private_client, pair: str, order: dict) -> str:
+    try:
+        await private_client.cancel_order(
+            pair, int(order.get("order_id")), str(order.get("type"))
+        )
+    except Exception as exc:
+        return f"gagal: {exc}"
+    return "dibatalkan"
+
+
 async def reconcile_startup(private_client, repo, logger, pairs: list[str]) -> dict:
     info = await private_client.get_info()
     balances = info.get("balance", {}) if isinstance(info, dict) else {}
@@ -18,7 +36,7 @@ async def reconcile_startup(private_client, repo, logger, pairs: list[str]) -> d
             repo.close_position(
                 row["position_id"],
                 close_reason="reconcile_saldo_kurang",
-                realized_pnl=0.0,
+                realized_pnl=None,
             )
             closed_externally.append(row["position_id"])
         else:
@@ -26,14 +44,16 @@ async def reconcile_startup(private_client, repo, logger, pairs: list[str]) -> d
     stray_orders = []
     for pair, orders in open_orders_by_pair.items():
         for order in orders:
-            stray_orders.append(
-                {
-                    "pair": pair,
-                    "order_id": str(order.get("order_id", "")),
-                    "client_order_id": order.get("client_order_id"),
-                    "type": order.get("type"),
-                }
-            )
+            entri = {
+                "pair": pair,
+                "order_id": str(order.get("order_id", "")),
+                "client_order_id": order.get("client_order_id"),
+                "type": order.get("type"),
+            }
+            if _milik_bot(order):
+                entri["aksi"] = await _batalkan(private_client, pair, order)
+            stray_orders.append(entri)
+    terbengkalai = [order for order in stray_orders if order.get("aksi") != "dibatalkan"]
     report = {
         "balance_idr": float(balances.get("idr", 0.0) or 0.0),
         "open_orders": sum(len(v) for v in open_orders_by_pair.values()),
@@ -41,9 +61,11 @@ async def reconcile_startup(private_client, repo, logger, pairs: list[str]) -> d
         "positions_adopted": adopted,
         "positions_closed_externally": closed_externally,
     }
-    logger.log(
-        "RECONCILE",
-        report,
-        level="WARNING" if (closed_externally or stray_orders) else "INFO",
-    )
+    if terbengkalai:
+        level = "ERROR"
+    elif closed_externally or stray_orders:
+        level = "WARNING"
+    else:
+        level = "INFO"
+    logger.log("RECONCILE", report, level=level)
     return report

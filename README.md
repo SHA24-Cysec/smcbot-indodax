@@ -88,10 +88,8 @@ python -m smcbot --mode live --config config/config.yaml
 ```
 
 Dashboard tampil otomatis di terminal interaktif; tambah `--headless` untuk
-mematikannya. Detail operasional, tombol dashboard, kontrol sinyal, dan
-prosedur live ada di `docs/runbook.md`. Hasil verifikasi dokumentasi API
-Indodax (endpoint, signing, rate limit, tanggal verifikasi) ada di
-`docs/exchange-notes.md`.
+mematikannya. Detail operasional, tombol dashboard, dan kontrol sinyal
+mengikuti bagian Fitur di atas; repo ini tidak menyertakan direktori `docs/`.
 
 ## Kredensial
 
