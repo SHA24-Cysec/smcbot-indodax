@@ -10,7 +10,11 @@ total.
 - Trading kripto berisiko tinggi. Bot ini tidak menjanjikan profit.
 - Indodax tidak menyediakan stop order sisi server lewat API. Stop loss
   dikelola bot. Jika bot mati, posisi terbuka tidak terlindungi.
-- Deadman Switch resmi hanya membatalkan open order, tidak menjual posisi.
+- Trade API v2 Indodax tidak lagi memiliki Deadman Switch sisi server.
+  Deadman di bot ini emulasi sisi klien: membatalkan open order bot saat
+  stop normal dan saat worker macet tanpa heartbeat. Jika proses bot mati
+  mendadak, open order tidak dibatalkan otomatis dan posisi terbuka tetap
+  tidak terlindungi.
 - Hasil backtest tidak menjamin hasil nyata: overfitting, slippage di pair
   illiquid, dan downtime bot adalah risiko nyata.
 - risk_pct bebas diatur tanpa batas atas. Nilai di atas 5% memicu peringatan
@@ -31,7 +35,7 @@ total.
 - Eksekusi paper identik live: fill disimulasikan VWAP dari orderbook nyata
   plus slippage dan fee. Live memakai limit dengan timeout cancel/replace
   atau market, idempotensi client_order_id, reconcile saat startup,
-  watchdog heartbeat, Deadman Switch opsional, Telegram opsional.
+  watchdog heartbeat, deadman emulasi klien opsional, Telegram opsional.
 - Multi pair async dengan state per pair, circuit breaker, retry backoff.
 - Scanner multi coin otomatis opsional: memilih top N pair IDR berdasarkan
   volume 24 jam, stablecoin dikecualikan, pemindaian ulang berkala, pair
@@ -96,8 +100,11 @@ mengikuti bagian Fitur di atas; repo ini tidak menyertakan direktori `docs/`.
 Hanya lewat environment variable `INDODAX_API_KEY` dan `INDODAX_API_SECRET`,
 atau file .env berizin 0600 di luar repo yang ditunjuk lewat
 `SMCBOT_ENV_FILE`. Token Telegram lewat `TELEGRAM_BOT_TOKEN`. Jangan pernah
-menaruh secret di dalam repo. Gunakan API key dengan izin view dan trade
-saja, tanpa withdraw, dan aktifkan IP whitelist jika tersedia.
+menaruh secret di dalam repo. Key harus **Trade API V2** yang dibuat di
+`https://indodax.com/trade_api`; key Trade API V1 legacy tidak didukung
+karena bot memakai TAPI v2 (`https://api.indodax.com`). Gunakan API key
+dengan izin view dan trade saja, tanpa withdraw, dan aktifkan IP whitelist
+jika tersedia.
 
 ## Struktur data
 

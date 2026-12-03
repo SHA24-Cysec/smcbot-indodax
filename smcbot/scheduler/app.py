@@ -12,7 +12,12 @@ from smcbot.exchange.public import PublicClient
 from smcbot.exchange.scanner import pilih_pair_otomatis
 from smcbot.execution.paper import PaperExecution
 from smcbot.execution.reconcile import reconcile_startup
-from smcbot.execution.watchdog import Heartbeat, deadman_loop, watchdog_loop
+from smcbot.execution.watchdog import (
+    Heartbeat,
+    cancel_bot_orders,
+    deadman_loop,
+    watchdog_loop,
+)
 from smcbot.notify.telegram import TelegramNotifier
 from smcbot.risk.kill_switch import KillSwitch
 from smcbot.risk.limits import RiskLimits, day_key_wib
@@ -454,8 +459,8 @@ class BotApp:
                 asyncio.create_task(
                     deadman_loop(
                         self.private,
-                        self._pairs_aktif,
-                        self.settings.execution.deadman_countdown_ms,
+                        self.heartbeat,
+                        self.settings.execution.deadman_countdown_ms / 1000.0,
                         self.settings.execution.heartbeat_interval_sec,
                         self.logger,
                         self.stop_event,
@@ -472,6 +477,21 @@ class BotApp:
         for task in semua:
             task.cancel()
         await asyncio.gather(*semua, return_exceptions=True)
+        if (
+            self.settings.mode == "live"
+            and self.settings.execution.deadman_switch_enabled
+            and self.private is not None
+        ):
+            dibatalkan = await cancel_bot_orders(self.private, self.logger)
+            self.logger.log(
+                "DEADMAN",
+                {
+                    "aksi": "cancel_semua_order_bot",
+                    "alasan": "stop_normal",
+                    "dibatalkan": dibatalkan,
+                },
+                level="WARNING",
+            )
         self.logger.log("SHUTDOWN", {"alasan": "berhenti_normal"})
         if self.notifier is not None:
             await self.notifier.send("smcbot berhenti")

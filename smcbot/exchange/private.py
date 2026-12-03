@@ -1,19 +1,103 @@
 import time
 from typing import Any
-from urllib.parse import urlencode
 
 import httpx
 
 from smcbot.exchange.errors import ApiHttpError, ApiResponseError, ApiValidationError
 from smcbot.exchange.ratelimit import RateLimiter
-from smcbot.exchange.signing import build_tapi_body, sign_tapi_body
+from smcbot.exchange.resilience import TRANSIENT_HTTP_CODES
+from smcbot.exchange.signing import build_v2_payload, sign_v2_payload
 
-TAPI_URL = "https://indodax.com/tapi"
+BASE_URL = "https://api.indodax.com"
 
 RL_TRADE_PER_SEC = 20.0
 RL_CANCEL_PER_SEC = 30.0
 RL_GENERAL_PER_SEC = 8.0
-RL_DEADMAN_PER_SEC = 1.0
+
+
+def _to_symbol(pair: str) -> str:
+    return pair.replace("_", "").upper()
+
+
+def _coin_from_symbol(symbol: str) -> str:
+    text = symbol.lower()
+    for quote in ("idr", "usdt"):
+        if text.endswith(quote) and len(text) > len(quote):
+            return text[: -len(quote)]
+    return text
+
+
+def _to_float(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _decimal_str(value: float) -> str:
+    text = f"{float(value):.10f}".rstrip("0").rstrip(".")
+    return text if text not in ("", "-0") else "0"
+
+
+def _order_to_v1_shape(order: Any, coin: str) -> dict:
+    if not isinstance(order, dict):
+        return {}
+    result: dict[str, Any] = {}
+    order_id = order.get("orderId")
+    if order_id is not None:
+        result["order_id"] = str(order_id)
+    client_order_id = order.get("clientOrderId")
+    if client_order_id is not None:
+        result["client_order_id"] = client_order_id
+    side = order.get("side")
+    if side:
+        result["type"] = str(side).lower()
+    status = order.get("status")
+    if status:
+        result["status"] = str(status).lower()
+    symbol = order.get("symbol")
+    if symbol:
+        result["symbol"] = str(symbol).upper()
+    price = order.get("price")
+    if price not in (None, ""):
+        result["price"] = price
+    original = _to_float(order.get("origQty"))
+    executed = _to_float(order.get("executedQty"))
+    result[f"order_{coin}"] = original
+    result[f"remain_{coin}"] = max(0.0, original - executed)
+    return result
+
+
+def _account_to_v1_shape(data: Any) -> dict:
+    balance: dict[str, float] = {}
+    balance_hold: dict[str, float] = {}
+    entries = data.get("balances") if isinstance(data, dict) else None
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            asset = str(entry.get("asset", "")).lower()
+            if not asset:
+                continue
+            balance[asset] = _to_float(entry.get("free"))
+            balance_hold[asset] = _to_float(entry.get("locked"))
+    result: dict[str, Any] = {"balance": balance, "balance_hold": balance_hold}
+    if isinstance(data, dict):
+        result["uid"] = data.get("uid")
+        result["can_trade"] = data.get("canTrade")
+    return result
+
+
+def _api_error(response: httpx.Response) -> Exception:
+    if response.status_code in TRANSIENT_HTTP_CODES:
+        return ApiHttpError(response.status_code, response.text)
+    try:
+        data = response.json()
+    except ValueError:
+        return ApiHttpError(response.status_code, response.text)
+    if isinstance(data, dict) and data.get("code") is not None and "msg" in data:
+        return ApiResponseError(str(data["msg"]), error_code=str(data["code"]))
+    return ApiHttpError(response.status_code, response.text)
 
 
 class PrivateClient:
@@ -23,7 +107,7 @@ class PrivateClient:
         api_secret: str,
         recv_window_ms: int = 5000,
         timeout: float = 15.0,
-        base_url: str = TAPI_URL,
+        base_url: str = BASE_URL,
         rate_limiter: RateLimiter | None = None,
     ):
         if not api_key or not api_secret:
@@ -45,40 +129,44 @@ class PrivateClient:
     def _timestamp_ms(self) -> int:
         return int(time.time() * 1000) + self._time_offset_ms
 
-    async def _call(
+    async def _request(
         self,
-        method: str,
+        http_method: str,
+        path: str,
         params: dict | None = None,
         limiter_name: str = "tapi:general",
         limiter_rate: float = RL_GENERAL_PER_SEC,
     ) -> Any:
         await self._limiter.acquire(limiter_name, limiter_rate, limiter_rate)
-        body = build_tapi_body(
-            method, params or {}, self._timestamp_ms(), self._recv_window_ms
+        payload = build_v2_payload(
+            params or {}, self._timestamp_ms(), self._recv_window_ms
         )
         headers = {
-            "Key": self._api_key,
-            "Sign": sign_tapi_body(self._api_secret, body),
-            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+            "X-APIKEY": self._api_key,
+            "Sign": sign_v2_payload(self._api_secret, payload),
         }
-        response = await self._client.post(self._base_url, content=body, headers=headers)
+        url = f"{self._base_url}{path}"
+        if http_method == "POST":
+            headers["Content-Type"] = "application/x-www-form-urlencoded"
+            response = await self._client.post(url, content=payload, headers=headers)
+        else:
+            response = await self._client.request(
+                http_method, f"{url}?{payload}", headers=headers
+            )
         if response.status_code != 200:
-            raise ApiHttpError(response.status_code, response.text)
+            raise _api_error(response)
         try:
             data = response.json()
         except ValueError as exc:
-            raise ApiValidationError(f"respons TAPI bukan JSON untuk {method}") from exc
-        if not isinstance(data, dict):
-            raise ApiValidationError(f"respons TAPI tidak dikenal untuk {method}")
-        if data.get("success") != 1:
-            raise ApiResponseError(
-                str(data.get("error", "error TAPI tanpa pesan")),
-                error_code=str(data.get("error_code")) if data.get("error_code") else None,
-            )
-        return data.get("return", data)
+            raise ApiValidationError(f"respons V2 bukan JSON untuk {path}") from exc
+        if isinstance(data, dict) and "code" in data and "msg" in data:
+            raise ApiResponseError(str(data["msg"]), error_code=str(data["code"]))
+        return data
 
     async def get_info(self) -> dict:
-        return await self._call("getInfo")
+        data = await self._request("GET", "/api/v2/account")
+        return _account_to_v1_shape(data)
 
     async def trade(
         self,
@@ -99,121 +187,166 @@ class PrivateClient:
             raise ValueError("order limit butuh price")
         if client_order_id is not None and len(client_order_id) > 36:
             raise ValueError("client_order_id maksimal 36 karakter")
-        base_symbol = pair.split("_")[0]
-        params: dict = {
-            "pair": pair,
-            "type": side,
-            "order_type": order_type,
-            "price": price,
-            "client_order_id": client_order_id,
-            "time_in_force": time_in_force,
+        base_coin = pair.split("_")[0]
+        params: dict[str, Any] = {
+            "symbol": _to_symbol(pair),
+            "side": side.upper(),
+            "type": order_type.upper(),
+            "newClientOrderId": client_order_id,
         }
+        if order_type == "limit":
+            params["price"] = _decimal_str(price)
+            if time_in_force:
+                params["timeInForce"] = str(time_in_force).upper()
         if side == "buy":
             if order_type == "market":
                 if idr_amount is None:
                     raise ValueError("market buy butuh idr_amount")
-                params["idr"] = idr_amount
+                params["quoteOrderQty"] = int(round(idr_amount))
             else:
                 if base_amount is None:
                     raise ValueError("limit buy butuh base_amount")
-                params[base_symbol] = base_amount
+                params["quantity"] = _decimal_str(base_amount)
         else:
             if base_amount is None:
                 raise ValueError("sell butuh base_amount")
-            params[base_symbol] = base_amount
-        return await self._call(
-            "trade",
+            params["quantity"] = _decimal_str(base_amount)
+        data = await self._request(
+            "POST",
+            "/api/v2/order",
             params,
             limiter_name=f"tapi:trade:{pair}",
             limiter_rate=RL_TRADE_PER_SEC,
         )
+        return _order_to_v1_shape(data, base_coin)
 
     async def open_orders(self, pair: str | None = None) -> dict:
-        return await self._call("openOrders", {"pair": pair} if pair else {})
+        params = {"symbol": _to_symbol(pair)} if pair else {}
+        data = await self._request("GET", "/api/v2/openOrders", params)
+        orders = data if isinstance(data, list) else []
+        converted = [
+            _order_to_v1_shape(order, _coin_from_symbol(str(order.get("symbol", ""))))
+            for order in orders
+            if isinstance(order, dict)
+        ]
+        return {"orders": converted}
 
-    async def get_order(self, pair: str, order_id: int) -> dict:
-        return await self._call("getOrder", {"pair": pair, "order_id": order_id})
-
-    async def get_order_by_client_order_id(self, client_order_id: str) -> dict:
-        return await self._call(
-            "getOrderByClientOrderId", {"client_order_id": client_order_id}
+    async def get_order(self, pair: str, order_id: int | str) -> dict:
+        data = await self._request(
+            "GET",
+            "/api/v2/order",
+            {"symbol": _to_symbol(pair), "orderId": str(order_id)},
         )
+        return {"order": _order_to_v1_shape(data, pair.split("_")[0])}
 
-    async def cancel_order(self, pair: str, order_id: int, side: str) -> dict:
+    async def get_order_by_client_order_id(
+        self, client_order_id: str, symbol: str | None = None
+    ) -> dict:
+        if symbol:
+            normalized = _to_symbol(symbol)
+            data = await self._request(
+                "GET",
+                "/api/v2/order",
+                {"symbol": normalized, "origClientOrderId": client_order_id},
+            )
+            return {"order": _order_to_v1_shape(data, _coin_from_symbol(normalized))}
+        order = await self._find_open_order(client_order_id)
+        if order is None:
+            raise ApiResponseError(
+                f"order dengan client_order_id {client_order_id} tidak ditemukan"
+            )
+        coin = _coin_from_symbol(str(order.get("symbol", "")))
+        return {"order": _order_to_v1_shape(order, coin)}
+
+    async def _find_open_order(self, client_order_id: str) -> dict | None:
+        data = await self._request("GET", "/api/v2/openOrders", {})
+        orders = data if isinstance(data, list) else []
+        for order in orders:
+            if isinstance(order, dict) and order.get("clientOrderId") == client_order_id:
+                return order
+        return None
+
+    async def cancel_order(self, pair: str, order_id: int | str, side: str) -> dict:
         if side not in ("buy", "sell"):
             raise ValueError("side harus buy atau sell")
-        return await self._call(
-            "cancelOrder",
-            {"pair": pair, "order_id": order_id, "type": side},
+        data = await self._request(
+            "DELETE",
+            "/api/v2/order",
+            {"symbol": _to_symbol(pair), "orderId": str(order_id)},
             limiter_name="tapi:cancel",
             limiter_rate=RL_CANCEL_PER_SEC,
         )
+        return _order_to_v1_shape(data, pair.split("_")[0])
 
-    async def cancel_by_client_order_id(self, client_order_id: str) -> dict:
-        return await self._call(
-            "cancelByClientOrderId",
-            {"client_order_id": client_order_id},
+    async def cancel_by_client_order_id(
+        self, client_order_id: str, symbol: str | None = None
+    ) -> dict:
+        params: dict[str, Any] = {"origClientOrderId": client_order_id}
+        if symbol:
+            params["symbol"] = _to_symbol(symbol)
+        else:
+            order = await self._find_open_order(client_order_id)
+            if order is None:
+                raise ApiResponseError(
+                    f"order dengan client_order_id {client_order_id} tidak ditemukan"
+                )
+            params["symbol"] = str(order.get("symbol", ""))
+            params["orderId"] = str(order.get("orderId", ""))
+        data = await self._request(
+            "DELETE",
+            "/api/v2/order",
+            params,
             limiter_name="tapi:cancel",
             limiter_rate=RL_CANCEL_PER_SEC,
         )
+        coin = _coin_from_symbol(str(params["symbol"]))
+        return _order_to_v1_shape(data, coin)
 
     async def order_history(
-        self, pair: str, count: int | None = None, from_id: int | None = None
+        self,
+        pair: str,
+        limit: int | None = None,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
     ) -> dict:
-        return await self._call(
-            "orderHistory", {"pair": pair, "count": count, "from": from_id}
+        data = await self._request(
+            "GET",
+            "/api/v2/order/histories",
+            {
+                "symbol": _to_symbol(pair),
+                "limit": limit,
+                "startTime": start_ms,
+                "endTime": end_ms,
+            },
         )
+        return {"orders": _data_list(data)}
 
     async def trade_history(
         self,
         pair: str,
-        count: int | None = None,
-        start_trade_id: int | None = None,
-        end_trade_id: int | None = None,
+        limit: int | None = None,
+        order_id: str | None = None,
+        client_order_id: str | None = None,
     ) -> dict:
-        return await self._call(
-            "tradeHistory",
+        data = await self._request(
+            "GET",
+            "/api/v2/myTrades",
             {
-                "pair": pair,
-                "count": count,
-                "from_id": start_trade_id,
-                "end_id": end_trade_id,
+                "symbol": _to_symbol(pair),
+                "limit": limit,
+                "orderId": order_id,
+                "clientOrderId": client_order_id,
             },
         )
+        return {"trades": _data_list(data)}
 
-    async def countdown_cancel_all(self, pairs: str, countdown_time_ms: int) -> dict:
-        if countdown_time_ms < 0:
-            raise ValueError("countdown_time_ms tidak boleh negatif")
-        await self._limiter.acquire("tapi:deadman", RL_DEADMAN_PER_SEC, RL_DEADMAN_PER_SEC)
-        body = urlencode(
-            {
-                "pair": pairs,
-                "countdownTime": countdown_time_ms,
-                "timestamp": self._timestamp_ms(),
-                "recvWindow": self._recv_window_ms,
-            }
-        )
-        headers = {
-            "Key": self._api_key,
-            "Sign": sign_tapi_body(self._api_secret, body),
-            "Content-Type": "application/x-www-form-urlencoded",
-        }
-        response = await self._client.post(
-            f"{self._base_url}/countdownCancelAll", content=body, headers=headers
-        )
-        if response.status_code != 200:
-            raise ApiHttpError(response.status_code, response.text)
-        try:
-            data = response.json()
-        except ValueError as exc:
-            raise ApiValidationError("respons countdownCancelAll bukan JSON") from exc
-        if not isinstance(data, dict) or data.get("success") != 1:
-            raise ApiResponseError(
-                str(data.get("error", "countdownCancelAll gagal"))
-                if isinstance(data, dict)
-                else "countdownCancelAll gagal",
-                error_code=str(data.get("error_code"))
-                if isinstance(data, dict) and data.get("error_code")
-                else None,
-            )
+
+def _data_list(data: Any) -> list:
+    if isinstance(data, dict):
+        entries = data.get("data")
+        if isinstance(entries, list):
+            return entries
+        return []
+    if isinstance(data, list):
         return data
+    return []

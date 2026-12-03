@@ -3,25 +3,20 @@ import hmac
 from urllib.parse import urlencode
 
 
-def sign_tapi_body(api_secret: str, body: str) -> str:
+def sign_v2_payload(api_secret: str, payload: str) -> str:
     return hmac.new(
-        api_secret.encode("utf-8"), body.encode("utf-8"), hashlib.sha512
+        api_secret.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256
     ).hexdigest()
 
 
-def build_tapi_body(
-    method: str,
+def build_v2_payload(
     params: dict,
     timestamp_ms: int,
     recv_window_ms: int,
 ) -> str:
     payload: dict = {
-        "method": method,
-        "timestamp": timestamp_ms,
-        "recvWindow": recv_window_ms,
+        key: value for key, value in params.items() if value is not None
     }
-    for key, value in params.items():
-        if value is None:
-            continue
-        payload[key] = value
+    payload["timestamp"] = timestamp_ms
+    payload["recvWindow"] = recv_window_ms
     return urlencode(payload)

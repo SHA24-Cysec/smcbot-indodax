@@ -121,7 +121,7 @@ class LiveExecution:
                 )
         except (ApiResponseError, ApiHttpError, httpx.HTTPError) as exc:
             recovered = await self._lookup_existing(
-                client_order_id, side, coin, ref_price, quantity
+                client_order_id, info.ticker_id, side, coin, ref_price, quantity
             )
             if recovered is not None:
                 return recovered
@@ -130,7 +130,12 @@ class LiveExecution:
         filled, avg_price = parse_order_fill(result, side, coin, ref_price)
         if filled <= 0:
             filled, avg_price = await self._poll_until_done(
-                client_order_id, side, coin, ref_price, self._settings.limit_timeout_sec
+                client_order_id,
+                info.ticker_id,
+                side,
+                coin,
+                ref_price,
+                self._settings.limit_timeout_sec,
             )
         filled = min(filled, quantity) if filled > 0 else 0.0
         if filled <= 0:
@@ -191,7 +196,7 @@ class LiveExecution:
                 )
             except (ApiResponseError, ApiHttpError, httpx.HTTPError) as exc:
                 recovered = await self._lookup_existing(
-                    attempt_id, side, coin, price, remaining
+                    attempt_id, info.ticker_id, side, coin, price, remaining
                 )
                 if recovered is not None:
                     return recovered
@@ -199,7 +204,9 @@ class LiveExecution:
                     break
                 return self._reject(side, client_order_id, quantity, str(exc))
             last_order_id = str(result.get("order_id", "")) or last_order_id
-            waited = await self._wait_or_cancel(attempt_id, side, coin, price, remaining)
+            waited = await self._wait_or_cancel(
+                attempt_id, info.ticker_id, side, coin, price, remaining
+            )
             if waited is None:
                 tak_terkonfirmasi = True
                 break
@@ -255,11 +262,17 @@ class LiveExecution:
         return ref_price
 
     async def _wait_or_cancel(
-        self, client_order_id: str, side: str, coin: str, price: float, quantity: float
+        self,
+        client_order_id: str,
+        pair: str,
+        side: str,
+        coin: str,
+        price: float,
+        quantity: float,
     ) -> tuple[float, float] | None:
         deadline = asyncio.get_running_loop().time() + self._settings.limit_timeout_sec
         while asyncio.get_running_loop().time() < deadline:
-            order = await self._fetch_order(client_order_id)
+            order = await self._fetch_order(client_order_id, pair)
             if order is not None:
                 status = str(order.get("status", "")).lower()
                 if status in DONE_STATUSES:
@@ -268,8 +281,8 @@ class LiveExecution:
                     return parse_order_fill(order, side, coin, price)
             await asyncio.sleep(self._poll_interval)
         with contextlib.suppress(Exception):
-            await self._private.cancel_by_client_order_id(client_order_id)
-        order = await self._fetch_order(client_order_id)
+            await self._private.cancel_by_client_order_id(client_order_id, symbol=pair)
+        order = await self._fetch_order(client_order_id, pair)
         if order is None:
             return None
         status = str(order.get("status", "")).lower()
@@ -280,11 +293,17 @@ class LiveExecution:
         return parse_order_fill(order, side, coin, price)
 
     async def _poll_until_done(
-        self, client_order_id: str, side: str, coin: str, price_fallback: float, timeout: float
+        self,
+        client_order_id: str,
+        pair: str,
+        side: str,
+        coin: str,
+        price_fallback: float,
+        timeout: float,
     ) -> tuple[float, float]:
         deadline = asyncio.get_running_loop().time() + timeout
         while asyncio.get_running_loop().time() < deadline:
-            order = await self._fetch_order(client_order_id)
+            order = await self._fetch_order(client_order_id, pair)
             if order is not None:
                 status = str(order.get("status", "")).lower()
                 if status in DONE_STATUSES or status == "cancelled":
@@ -292,11 +311,13 @@ class LiveExecution:
             await asyncio.sleep(self._poll_interval)
         return 0.0, price_fallback
 
-    async def _fetch_order(self, client_order_id: str) -> dict | None:
+    async def _fetch_order(self, client_order_id: str, pair: str) -> dict | None:
         result = None
         for attempt in range(FETCH_ORDER_ATTEMPTS):
             try:
-                result = await self._private.get_order_by_client_order_id(client_order_id)
+                result = await self._private.get_order_by_client_order_id(
+                    client_order_id, symbol=pair
+                )
                 break
             except ApiResponseError:
                 if attempt == FETCH_ORDER_ATTEMPTS - 1:
@@ -308,12 +329,13 @@ class LiveExecution:
     async def _lookup_existing(
         self,
         client_order_id: str,
+        pair: str,
         side: str,
         coin: str,
         price_fallback: float,
         requested: float,
     ) -> OrderOutcome | None:
-        order = await self._fetch_order(client_order_id)
+        order = await self._fetch_order(client_order_id, pair)
         if order is None:
             return None
         filled, avg = parse_order_fill(order, side, coin, price_fallback)

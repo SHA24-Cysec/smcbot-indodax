@@ -1,29 +1,19 @@
-from smcbot.exchange.signing import build_tapi_body, sign_tapi_body
+from smcbot.exchange.signing import build_v2_payload, sign_v2_payload
 
-DOC_SECRET = "da78a39e9dda31c399bcc293d997a347dc7fd0408cb5151931243a302b273ec3238510ea61e11f7c"
-DOC_BODY = "pair=btc_idr%2Ceth_idr&countdownTime=10000&timestamp=1578304294001&recvWindow=1578303937000"
-DOC_SIGN = (
-    "29ff89378b9f33954b0f5319488190078f091c7723d886c5c2a4a0b06ef793d7"
-    "d3b99155d63410203a21355e5e2757cb4e566adbd67ec37b8257a68d8c72877c"
-)
+DOC_SECRET = "f60617a68fcce028f0a90bc9eb765d17379eb548cc935c01a7ee3186eecf870e9b68f27a31bcfe8d"
+DOC_QUERY = "symbol=btcidr&limit=100&timestamp=1578304294000&recvWindow=5000"
+DOC_SIGN = "58b503019a8f2754af7097b4d981913a8dca9e5cb2b408061cbd48736a940558"
 
 
 def test_sign_matches_official_doc_vector():
-    assert sign_tapi_body(DOC_SECRET, DOC_BODY) == DOC_SIGN
+    assert sign_v2_payload(DOC_SECRET, DOC_QUERY) == DOC_SIGN
 
 
-def test_build_body_contains_method_timestamp_recv_window():
-    body = build_tapi_body("getInfo", {}, 1700000000000, 5000)
-    assert body == "method=getInfo&timestamp=1700000000000&recvWindow=5000"
+def test_build_payload_places_params_before_timestamp_and_recv_window():
+    body = build_v2_payload({"symbol": "BTCIDR", "side": "BUY"}, 1700000000000, 5000)
+    assert body == "symbol=BTCIDR&side=BUY&timestamp=1700000000000&recvWindow=5000"
 
 
-def test_build_body_drops_none_and_encodes():
-    body = build_tapi_body(
-        "trade",
-        {"pair": "btc_idr", "price": None, "client_order_id": "abc_1-2"},
-        1700000000000,
-        5000,
-    )
-    assert "price" not in body
-    assert "pair=btc_idr" in body
-    assert "client_order_id=abc_1-2" in body
+def test_build_payload_drops_none():
+    body = build_v2_payload({"price": None, "quantity": 0.5}, 1700000000000, 5000)
+    assert body == "quantity=0.5&timestamp=1700000000000&recvWindow=5000"
