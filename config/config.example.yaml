@@ -1,115 +1,302 @@
+# Konfigurasi smcbot (bot trading spot Indodax, long-only). Ini template
+# contoh: salin ke config/config.yaml (sudah di-gitignore) lalu sesuaikan.
+# Validasi ketat saat startup — kunci tak dikenal atau nilai di luar rentang
+# schema langsung ditolak.
+#
+# KEAMANAN: kredensial TIDAK boleh berada di file ini. INDODAX_API_KEY,
+# INDODAX_API_SECRET, dan TELEGRAM_BOT_TOKEN wajib lewat environment
+# variable atau file .env berizin 0600 di luar repo (ditunjuk via
+# SMCBOT_ENV_FILE). Pakai key Trade API V2 dengan izin view+trade saja
+# (tanpa withdraw) dan aktifkan IP whitelist. Jangan pernah commit secret.
+
+# Mode operasi: "paper" (simulasi tanpa dana) | "live" (order nyata).
+# Default schema "paper"; dapat ditimpa flag CLI --mode. Salah set "live"
+# = order dengan dana nyata; wajib kredensial env + konfirmasi ketik manual
+# saat startup. Folder data paper/live terpisah otomatis.
 mode: paper
+# Akar folder data runtime (database SQLite + event log per mode:
+# data/paper, data/live). Path (default "./data"); dapat ditimpa env
+# SMCBOT_DATA_DIR. Salah isi = riwayat/order trade tidak ditemukan; DB
+# menolak dibuka oleh mode lain (paper/live tercampur = bot gagal start).
 data_dir: ./data
+# Level log: DEBUG|INFO|WARNING|ERROR (string; default "INFO").
+# TODO: konfirmasi — didefinisikan di schema tapi belum dibaca kode mana pun.
 log_level: INFO
 
+# Pair yang dipantau manual. Startup gagal bila pairs kosong dan
+# scanner.enabled=false; pair duplikat ditolak.
 pairs:
+  # ID pair Indodax: huruf kecil + "_idr" (pola ^[a-z0-9]+_idr$; wajib).
+  # Divalidasi terhadap bursa saat startup; pair tidak valid = worker gagal.
   - pair: btc_idr
+    # Timeframe candle (menit): "1"|"5"|"15"|"30"|"60"|"240"|"1D" (string;
+    # default schema "15"). Salah = analisis SMC & SL jalan di kerangka salah.
     timeframe: "15"
+    # true = pair dipantau & boleh entry. Default schema true; contoh set
+    # false. Pair disabled tidak dijalankan sama sekali.
     enabled: false
+    # Override per pair: risk_pct/timeframe/entry/stop/trailing/exit
+    # (object; {} = pakai setelan global). override.risk_pct menimpa sizing
+    # pair ini — salah isi = ukuran posisi (dana berisiko) salah.
     override: {}
   - pair: eth_idr
     timeframe: "60"
     enabled: false
+    # Contoh override: risiko pair ini lebih kecil, 0.5% ekuitas per trade.
     override:
       risk_pct: 0.5
 
+# Scanner: pemilih pair otomatis dari volume 24 jam (multi-coin).
 scanner:
+  # true = bot otomatis memindai & memantau top pair IDR; pair manual
+  # (pairs.enabled) tak pernah dilepas, pair hasil scan dilepas saat keluar
+  # top kecuali ada posisi terbuka. Default schema false; contoh true.
   enabled: true
+  # Banyak pair teratas yang dipantau (int 1-20; default schema 10, contoh
+  # 15). Terlalu tinggi = beban API/CPU naik.
   top_n: 15
+  # Volume 24 jam minimum pair (IDR; float >=0; default 1.000.000.000).
+  # Terlalu rendah = pair tidak likuid ikut terpantau (risiko slippage).
   min_volume_idr_24h: 1000000000
+  # Timeframe candle pair hasil scan (menit; pilihan sama pairs; default
+  # "15").
   timeframe: "15"
+  # Interval pemindaian ulang (menit; int 5-1440; default 60). Kecil = boros
+  # kuota API; besar = pair baru terlambat terdeteksi.
   refresh_minutes: 60
+  # Base coin yang dikecualikan dari scan (list string; otomatis lowercase;
+  # default daftar stablecoin). Pair stablecoin tidak layak ditradingkan.
   exclude_coins:
     [usdt, usdc, usdp, usds, usde, usdd, usd1, dai, tusd, gusd, busd, fdusd,
      pyusd, rlusd, frax, lusd, susd, eurt, eurs, eurc, aeur, xsgd, xidr,
      idrt, idrx, bidr]
+  # ID pair yang dikecualikan persis dari scan (list; default [] = semua
+  # pair boleh terpilih).
   exclude_pairs: []
 
+# Parameter engine SMC (port Pine Script "Smart Money Concepts [LuxAlgo]").
+# Salah set = sinyal, order block, dan SL berubah; backtest vs live harus
+# memakai nilai yang sama.
 smc:
+  # Panjang swing/pivot deteksi struktur (bar; int 10-500; default 50).
   swing_length: 50
+  # Panjang struktur internal (bar; int 2-100; default 5).
   internal_length: 5
+  # Panjang leg deteksi EQH/EQL (bar; int 1-50; default 3).
   eq_bars: 3
+  # Ambang level "equal": selisih < eq_threshold x ATR dianggap sama
+  # (float 0-0.5; default 0.1). Terlalu besar = EQ palsu meningkat.
   eq_threshold: 0.1
+  # Sumber volatilitas filter order block: "atr" | "range" (default "atr").
   ob_volatility_source: atr
+  # Kriteria mitigasi OB: "close" = close menembus zona; "highlow" = cukup
+  # high/low menyentuh (default "close"). Salah = zona OB hilang terlalu
+  # cepat/lambat -> level entry & SL bergeser.
   ob_mitigation: close
+  # Maks order block yang dilacak per pair (int 1-1000; default 100).
   max_order_blocks: 100
+  # Filter konfluensi wick untuk candle BOS/CHoCH (bool; default false =
+  # semua candle lolos).
   confluence_filter: false
+  # Aktifkan deteksi Fair Value Gap (bool; default false).
   fvg_enabled: false
+  # true = ambang minimum ukuran FVG dihitung otomatis (rerata pergerakan
+  # candle); false = ambang 0. Default true; hanya berpengaruh jika
+  # fvg_enabled true.
   fvg_auto_threshold: true
+  # TODO: konfirmasi — (int 0-500; default 1) ada di schema tapi tidak
+  # diteruskan ke engine SMC.
   fvg_extend_bars: 1
+  # Timeframe FVG higher-TF: "1".."1D" | null = sama dgn timeframe pair
+  # (default null).
   fvg_timeframe: null
+  # Aktifkan level MTF harian/mingguan/bulanan (bool; default false).
   mtf_levels_enabled: false
+  # Offset zona waktu batas hari/minggu/bulan level MTF (jam; int -12..14;
+  # default 7 = WIB). Salah = level harian bergeser beberapa jam.
   levels_tz_offset_hours: 7
+  # Rumus referensi konfluensi paritas ketat Pine LuxAlgo (bool; default
+  # true); hanya berpengaruh jika confluence_filter true.
   strict_parity: true
 
+# Aturan entry: sinyal lahir bila profil + filter lolos semua.
 entry:
+  # Profil entry aktif: "structure_break"|"ob_retest"|"mtf_confirm" (list,
+  # minimal 1; default ["mtf_confirm"]).
   profiles: [mtf_confirm]
+  # Level struktur utk BOS/CHoCH entry: "swing"|"internal"|"both" (default
+  # "internal").
   structure_level: internal
+  # Window lookback CHoCH profil mtf_confirm (bar; int 1-500; default 10).
   mtf_confirm_choch_window: 10
+  # Konfirmasi retest OB: "bullish_close" (candle close bullish) |
+  # "bos_internal" (default "bullish_close").
   ob_retest_confirmation: bullish_close
+  # TODO: konfirmasi — (string|null; default null) didefinisikan di schema
+  # tapi tidak dibaca kode mana pun.
   higher_timeframe: null
+  # Filter tambahan sebelum entry (semua opsional; false/null = nonaktif).
   filters:
+    # true = entry hanya saat tren swing bullish.
     require_swing_trend_bullish: false
+    # true = entry hanya di zona discount.
     require_discount_zone: false
+    # true = entry hanya jika ada FVG bullish belum termitigasi di dekat
+    # harga (jarak diatur fvg_max_distance_pct).
     require_unmitigated_fvg: false
+    # Jarak maksimum FVG dari harga close, persen (float >0-50; default
+    # 1.0).
     fvg_max_distance_pct: 1.0
+    # Volume notional candle minimum (volume x close; IDR; float >0; default
+    # null = nonaktif). Di bawah ambang = entry ditolak (filter_volume).
     min_volume_quote: null
+    # Spread maksimum saat sinyal, persen (float >0-10; null = nonaktif).
+    # Filter sinyal; guard sebelum order nyata ada di risk.max_spread_pct.
     max_spread_pct: null
+    # Jam trading "HH:MM-HH:MM" dalam UTC (string|null; null = 24 jam).
+    # Format salah = config ditolak saat validasi.
     trading_hours_utc: null
 
+# Stop loss awal — dikelola bot, BUKAN bursa. Bot mati = posisi terbuka
+# tidak terlindungi.
 stop:
+  # Sumber SL awal: "order_block" | "structure" (default "order_block").
   source: order_block
+  # Buffer SL di luar level struktur, kelipatan ATR (float 0-10; default
+  # 0.5). Kecil = SL sering kena wick; besar = rugi per trade lebih lebar.
   atr_buffer_k: 0.5
+  # Jarak SL maksimum dari harga entry, persen (float >0-100; null = tanpa
+  # batas). Melebihi ambang = entry ditolak.
   max_sl_pct: null
 
+# Trailing stop — menggeser SL ke arah profit (SL hanya boleh naik).
 trailing:
+  # Profit pemicu trailing dalam R (kelipatan jarak SL; float >0-100;
+  # default 1.0).
   activation_r: 1.0
+  # Mode trailing: "structure"|"atr"|"percent" (default "structure").
   mode: structure
+  # Jarak trailing dari harga tertinggi, kelipatan ATR (float >0-20; default
+  # 1.5) — hanya utk mode "atr".
   atr_k: 1.5
+  # Jarak trailing dari harga tertinggi, persen (float >0-50; default 1.0)
+  # — hanya utk mode "percent".
   percent: 1.0
 
+# Exit posisi selain SL/trailing.
 exit:
+  # Exit saat CHoCH bearish pada swing (bool; default false).
   on_bearish_swing_choch: false
+  # Exit paksa setelah N bar terbuka (int >=1; null = nonaktif; default
+  # null).
   time_stop_bars: null
+  # Take profit dalam R: TP = entry + take_profit_r x jarak SL (float >0;
+  # null = nonaktif; default null).
   take_profit_r: null
 
+# Batas risiko — pengaman dana; salah set memperbesar kerugian nyata.
 risk:
+  # Risiko per trade: persen ekuitas (float >0-100). Default schema 1.0;
+  # contoh file 0.5. Sizing = (ekuitas x risk_pct/100) / jarak SL. Di mode
+  # live = dana nyata berisiko per posisi; di atas warn_above_pct memicu
+  # peringatan + konfirmasi ketik saat startup.
   risk_pct: 0.5
+  # Ambang peringatan risk_pct tinggi saat konfirmasi live, persen (float
+  # >0-100; default 5.0). Hanya peringatan, tidak memblokir.
   warn_above_pct: 5.0
+  # Maks posisi terbuka bersamaan (int >=1; null = tanpa batas). null =
+  # posisi bisa menumpuk tanpa batas agregat.
   max_open_positions: null
+  # Maks total eksposur terbuka sebagai persen ekuitas (float >0-100; null
+  # = tanpa batas). null = tidak ada batas risiko gabungan antar pair.
   max_total_exposure_pct: null
   # Rugi hari ini (reset 00:00 WIB) menyentuh 3% ekuitas -> entry diblokir
   # sampai hari berganti. Bertahan setelah restart (dimuat ulang dari DB).
+  # Batas rugi harian, persen ekuitas (float >0-100; default null =
+  # nonaktif; contoh 3.0). Nilai kecil = pembatasan rugi lebih cepat.
   daily_loss_limit_pct: 3.0
+  # Jumlah loss beruntun pemicu cooldown (int >=1; null = nonaktif; default
+  # null).
   cooldown_after_losses: null
+  # Durasi cooldown setelah terpicu, menit (int >=1; default 60). Entry
+  # diblokir selama periode ini.
   cooldown_minutes: 60
+  # true = maksimal 1 posisi per pair. Default schema false; contoh true.
+  # false = pair sama bisa menumpuk beberapa posisi (risiko berlipat).
   one_position_per_pair: true
   # Guard pra-entry (null = nonaktif): spread bid-ask maksimal, dan
   # likuiditas sisi jual dalam jendela depth_window_pct di atas ask
   # terbaik harus >= min_depth_multiple x nilai order.
+  # Spread bid-ask maksimum, persen (float >0-10; null = guard nonaktif;
+  # contoh 1.0). Lebih lebar = entry dibatalkan sebelum order dikirim.
   max_spread_pct: 1.0
+  # Kelipatan minimum likuiditas sisi jual terhadap nilai order (float
+  # >0-100; null = guard nonaktif; contoh 3.0). Kurang likuid = entry
+  # dibatalkan.
   min_depth_multiple: 3.0
+  # Jendela harga di atas best ask utk hitung likuiditas, persen (float
+  # >0-10; default 0.5). Berlaku jika min_depth_multiple terisi.
   depth_window_pct: 0.5
 
+# Eksekusi order, polling, dan simulasi paper — berdampak langsung ke order
+# nyata di mode live.
 execution:
+  # Jenis order live: "limit" | "market" (default "limit"). market = langsung
+  # isi (fee taker + slippage); limit = harga terkontrol tapi bisa tidak
+  # terisi.
   order_type: limit
+  # Waktu tunggu order limit agar terisi sebelum dibatalkan, detik (int
+  # 1-3600; default 30). Pendek = sering batal/ganti harga (fill meleset);
+  # panjang = reaksi market melambat.
   limit_timeout_sec: 30
+  # Nasib sisa qty setelah SEMUA attempt habis: "cancel_replace" = dibiarkan
+  # batal (entry tidak jadi); "market" = paksa isi via market (pasti masuk,
+  # bayar slippage). Default "cancel_replace".
   limit_timeout_action: cancel_replace
+  # Attempt repost limit tambahan (int 0-20; total pemasangan = n+1; default
+  # 3). 0 = sekali pasang, sisa qty langsung limit_timeout_action.
   max_replace_attempts: 3
   # Hemat bandwidth: naikkan ke 15.0 / 60.0 (10 pair ~72 MB/hari vs ~215 MB),
   # trade-off reaksi SL maksimal 15 dtk.
+  # Interval cek harga utk SL/trailing, detik (float 0.5-300; default 5.0).
+  # Besar = hemat API tapi reaksi SL melambat (dana berisiko).
   price_poll_interval_sec: 5.0
+  # Interval polling candle tertutup, detik (float 1-600; default 20.0).
   candle_poll_interval_sec: 20.0
+  # recvWindow utk signature TAPI v2 (ms; int 1000-60000; default 5000).
+  # Terlalu kecil + clock skew = request order ditolak bursa.
   recv_window_ms: 5000
+  # Deadman emulasi klien (hanya live): membatalkan open order bot saat
+  # worker macet tanpa heartbeat. Default false. CATATAN: jika proses bot
+  # mati total, deadman tidak berjalan — posisi terbuka tetap tak
+  # terlindungi (Indodax tidak punya stop server-side).
   deadman_switch_enabled: false
+  # Ambang heartbeat stale sebelum order dibatalkan, ms (int 10000-600000;
+  # default 60000). Terlalu kecil = order mudah batal saat jaringan lambat.
   deadman_countdown_ms: 60000
+  # Interval polling deadman loop, detik (int 5-300; default 30).
   heartbeat_interval_sec: 30
+  # Parameter simulasi paper & backtest (tidak dipakai saat live).
   paper:
+    # Saldo awal simulasi (IDR; float >0; default 10.000.000).
     initial_balance_idr: 10000000
+    # Fee taker simulasi paper & backtest, persen (float 0-5; default 0.2).
+    # Dipakai utk sisi beli & jual simulasi.
     fee_pct_taker: 0.2
+    # TODO: konfirmasi — fee maker (persen; float 0-5; default 0.1) ada di
+    # schema tapi tidak dibaca kode eksekusi/backtest.
     fee_pct_maker: 0.1
+    # Slippage simulasi fill paper, persen (float 0-5; default 0.05): fill
+    # = harga VWAP orderbook x (1 +/- slippage). Terlalu kecil = hasil paper
+    # terlalu optimis.
     slippage_pct: 0.05
 
+# Notifikasi Telegram (opsional). Token bot = env TELEGRAM_BOT_TOKEN —
+# JANGAN menaruh token di file ini atau di repo.
 telegram:
+  # Aktifkan notifikasi (bool; default false). Efektif hanya jika
+  # enabled=true + chat_id terisi + env TELEGRAM_BOT_TOKEN ada.
   enabled: false
+  # Chat ID tujuan notifikasi (string|null; default null; wajib jika
+  # enabled=true). Bukan secret, tapi jangan dipublikasikan.
   chat_id: null
