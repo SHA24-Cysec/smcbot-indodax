@@ -5,17 +5,17 @@ log_level: INFO
 pairs:
   - pair: btc_idr
     timeframe: "15"
-    enabled: true
+    enabled: false
     override: {}
   - pair: eth_idr
     timeframe: "60"
-    enabled: true
+    enabled: false
     override:
       risk_pct: 0.5
 
 scanner:
-  enabled: false
-  top_n: 10
+  enabled: true
+  top_n: 15
   min_volume_idr_24h: 1000000000
   timeframe: "15"
   refresh_minutes: 60
@@ -74,9 +74,9 @@ exit:
   take_profit_r: null
 
 risk:
-  risk_pct: 1.0
+  risk_pct: 0.5
   warn_above_pct: 5.0
-  max_open_positions: 3
+  max_open_positions: null
   max_total_exposure_pct: null
   # Rugi hari ini (reset 00:00 WIB) menyentuh 3% ekuitas -> entry diblokir
   # sampai hari berganti. Bertahan setelah restart (dimuat ulang dari DB).
