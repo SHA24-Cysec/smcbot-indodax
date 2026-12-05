@@ -56,6 +56,12 @@ class SmcSettings(StrictModel):
     strict_parity: bool = True
 
 
+class HeikinAshiFilterSettings(StrictModel):
+    enabled: bool = False
+    mode: Literal["bullish", "strong"] = "strong"
+    min_consecutive: int = Field(default=1, ge=1, le=10)
+
+
 class EntryFilterSettings(StrictModel):
     require_swing_trend_bullish: bool = False
     require_discount_zone: bool = False
@@ -64,6 +70,7 @@ class EntryFilterSettings(StrictModel):
     min_volume_quote: float | None = Field(default=None, gt=0.0)
     max_spread_pct: float | None = Field(default=None, gt=0.0, le=10.0)
     trading_hours_utc: str | None = None
+    heikin_ashi: HeikinAshiFilterSettings = Field(default_factory=HeikinAshiFilterSettings)
 
     @field_validator("trading_hours_utc")
     @classmethod

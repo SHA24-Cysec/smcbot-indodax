@@ -11,6 +11,7 @@ from smcbot.smc.model import (
     OrderBlock,
     SmcUpdate,
 )
+from smcbot.strategy.heikin_ashi import HeikinAshiTracker
 from smcbot.strategy.model import Candle, CostContext, EntrySignal
 from smcbot.strategy.stops import compute_initial_stop, validate_stop
 
@@ -47,7 +48,17 @@ class StrategyEngine:
         self._last_swing_bull_choch_bar: int | None = None
         self._armed_ob: OrderBlock | None = None
         self._armed_at: int | None = None
+        self._ha = HeikinAshiTracker()
         self.last_rejections: list[str] = []
+
+    @property
+    def ha_tracker(self) -> HeikinAshiTracker:
+        return self._ha
+
+    def observe(
+        self, time: int, open: float, high: float, low: float, close: float
+    ) -> None:
+        self._ha.observe(time, open, high, low, close)
 
     def _scope_matches(self, scope: str) -> bool:
         level = self._entry.structure_level
@@ -162,6 +173,11 @@ class StrategyEngine:
             if not self._has_nearby_bullish_fvg(engine, candle.close, filters.fvg_max_distance_pct):
                 self.last_rejections.append("filter_fvg")
                 return False
+        heikin_ashi = filters.heikin_ashi
+        if heikin_ashi.enabled:
+            if self._ha.streak(heikin_ashi.mode) < heikin_ashi.min_consecutive:
+                self.last_rejections.append("filter_heikin_ashi")
+                return False
         if filters.min_volume_quote is not None:
             if candle.volume * candle.close < filters.min_volume_quote:
                 self.last_rejections.append("filter_volume")
@@ -216,6 +232,13 @@ class StrategyEngine:
         if not valid:
             self.last_rejections.append(reason)
             return None
+        meta: dict = {
+            "atr": None if math.isnan(engine.atr_value) else engine.atr_value,
+            "swing_bias": engine.swing_trend.bias,
+            "internal_bias": engine.internal_trend.bias,
+        }
+        if self._entry.filters.heikin_ashi.enabled:
+            meta["ha_streak"] = self._ha.streak(self._entry.filters.heikin_ashi.mode)
         return EntrySignal(
             bar_time=candle.time,
             bar_index=update.bar_index,
@@ -224,11 +247,7 @@ class StrategyEngine:
             stop_price=stop_price,
             stop_source=stop_source,
             r_distance=entry_price - stop_price,
-            meta={
-                "atr": None if math.isnan(engine.atr_value) else engine.atr_value,
-                "swing_bias": engine.swing_trend.bias,
-                "internal_bias": engine.internal_trend.bias,
-            },
+            meta=meta,
         )
 
 

@@ -156,6 +156,23 @@ entry:
     # Jam trading "HH:MM-HH:MM" dalam UTC (string|null; null = 24 jam).
     # Format salah = config ditolak saat validasi.
     trading_hours_utc: null
+    # Konfirmasi entry berbasis candle Heikin Ashi (HA) — opsional, hanya
+    # konfirmasi, BUKAN sumber harga: entry/SL/trailing/sizing tetap memakai
+    # candle asli. HA memakai close bar berjalan sehingga lebih halus dan
+    # terlambat dari candle asli; trade-off lag makin besar dengan
+    # min_consecutive tinggi.
+    heikin_ashi:
+      # true = filter aktif; false (default) = perilaku identik tanpa filter.
+      # Filter dievaluasi setelah filter FVG; gagal = entry ditolak
+      # (filter_heikin_ashi).
+      enabled: false
+      # Jenis candle HA yang dihitung: "bullish" (ha_close > ha_open) |
+      # "strong" (bullish dan tanpa lower wick HA: ha_low >= ha_open;
+      # default "strong"). "strong" lebih ketat = sinyal lebih sedikit.
+      mode: strong
+      # Jumlah candle HA berurutan memenuhi mode sampai bar sinyal (int 1-10;
+      # default 1). Makin besar = konfirmasi makin ketat, entry makin telat.
+      min_consecutive: 1
 
 # Stop loss awal — dikelola bot, BUKAN bursa. Bot mati = posisi terbuka
 # tidak terlindungi.

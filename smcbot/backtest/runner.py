@@ -142,6 +142,9 @@ class BacktestRunner:
             update = self._engine.process_bar(
                 candle.time, candle.open, candle.high, candle.low, candle.close, candle.volume
             )
+            self._strategy.observe(
+                candle.time, candle.open, candle.high, candle.low, candle.close
+            )
             if tracker is not None and not tracker.closed:
                 structure_low = self._engine.internal_low.current_level
                 if math.isnan(structure_low):

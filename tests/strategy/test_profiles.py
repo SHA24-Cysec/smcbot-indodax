@@ -241,3 +241,166 @@ def test_sl_too_tight_rejected():
     )
     assert signal is None
     assert "jarak_sl_di_bawah_biaya" in strategy.last_rejections
+
+
+def naikkan_ha(strategy, jumlah, mulai=60):
+    bars = [
+        (60, 10.0, 12.0, 9.0, 11.0),
+        (120, 11.0, 13.0, 10.5, 12.5),
+        (180, 12.5, 14.0, 11.5, 12.0),
+        (240, 13.5, 15.0, 13.0, 14.5),
+        (300, 14.5, 16.0, 14.0, 15.5),
+        (360, 15.5, 16.5, 15.25, 15.75),
+    ]
+    for bar in bars[:jumlah]:
+        strategy.observe(bar[0] + mulai, *bar[1:])
+
+
+def bullish_ber_wick(strategy, jumlah, mulai=60):
+    bars = [
+        (60, 10.0, 11.0, 9.5, 10.4),
+        (120, 10.4, 11.4, 9.9, 10.8),
+        (180, 10.8, 11.8, 10.3, 11.2),
+    ]
+    for bar in bars[:jumlah]:
+        strategy.observe(bar[0] + mulai, *bar[1:])
+
+
+def bounce_ha(strategy, mulai=60):
+    strategy.observe(600 + mulai, 12.0, 12.2, 9.0, 9.5)
+
+
+def entry_ha(**ha):
+    filter_ha = {"enabled": True, "mode": "strong", "min_consecutive": 1}
+    filter_ha.update(ha)
+    return EntrySettings(
+        profiles=["structure_break"],
+        structure_level="internal",
+        filters={"heikin_ashi": filter_ha},
+    )
+
+
+def sinyal_break(strategy, bar_index=100):
+    return strategy.on_bar(
+        make_update(bar_index=bar_index, breaks=[internal_bull_break(bar_index)]),
+        candle(),
+        fake_engine(),
+        COST,
+    )
+
+
+def test_heikin_ashi_default_nonaktif_tidak_menolak():
+    strategy = StrategyEngine(
+        EntrySettings(profiles=["structure_break"], structure_level="internal"),
+        StopSettings(atr_buffer_k=0.0),
+    )
+    signal = sinyal_break(strategy)
+    assert signal is not None
+    assert "ha_streak" not in signal.meta
+    assert "filter_heikin_ashi" not in strategy.last_rejections
+
+
+def test_heikin_ashi_strong_lolos_dan_isi_meta():
+    strategy = StrategyEngine(entry_ha(), StopSettings(atr_buffer_k=0.0))
+    naikkan_ha(strategy, 6)
+    signal = sinyal_break(strategy)
+    assert signal is not None
+    assert signal.meta["ha_streak"] == 5
+    strategy_2 = StrategyEngine(entry_ha(min_consecutive=2), StopSettings(atr_buffer_k=0.0))
+    naikkan_ha(strategy_2, 6)
+    sinyal_2 = sinyal_break(strategy_2)
+    assert sinyal_2 is not None
+    assert sinyal_2.meta["ha_streak"] == 5
+
+
+def test_heikin_ashi_ditolak_tanpa_streak():
+    strategy = StrategyEngine(entry_ha(), StopSettings(atr_buffer_k=0.0))
+    assert sinyal_break(strategy) is None
+    assert strategy.last_rejections == ["filter_heikin_ashi"]
+    naikkan_ha(strategy, 1)
+    assert sinyal_break(strategy) is None
+    assert "filter_heikin_ashi" in strategy.last_rejections
+
+
+def test_heikin_ashi_mode_menentukan_lolos():
+    strategi_strong = StrategyEngine(
+        entry_ha(mode="strong", min_consecutive=1), StopSettings(atr_buffer_k=0.0)
+    )
+    bullish_ber_wick(strategi_strong, 3)
+    assert sinyal_break(strategi_strong) is None
+    assert strategi_strong.last_rejections == ["filter_heikin_ashi"]
+    strategi_bullish = StrategyEngine(
+        entry_ha(mode="bullish", min_consecutive=1), StopSettings(atr_buffer_k=0.0)
+    )
+    bullish_ber_wick(strategi_bullish, 3)
+    assert sinyal_break(strategi_bullish) is not None
+
+
+def test_heikin_ashi_reset_saat_candle_bearish():
+    strategi_strong = StrategyEngine(
+        entry_ha(mode="strong", min_consecutive=2), StopSettings(atr_buffer_k=0.0)
+    )
+    naikkan_ha(strategi_strong, 6)
+    bounce_ha(strategi_strong)
+    assert sinyal_break(strategi_strong) is None
+    assert "filter_heikin_ashi" in strategi_strong.last_rejections
+    strategi_bullish = StrategyEngine(
+        entry_ha(mode="bullish", min_consecutive=2), StopSettings(atr_buffer_k=0.0)
+    )
+    naikkan_ha(strategi_bullish, 6)
+    bounce_ha(strategi_bullish)
+    assert sinyal_break(strategi_bullish) is None
+
+
+def test_heikin_ashi_min_consecutive_dihormati():
+    strategi_3 = StrategyEngine(
+        entry_ha(mode="bullish", min_consecutive=3), StopSettings(atr_buffer_k=0.0)
+    )
+    bullish_ber_wick(strategi_3, 3)
+    assert sinyal_break(strategi_3) is not None
+    assert strategi_3.last_rejections == []
+    strategi_4 = StrategyEngine(
+        entry_ha(mode="bullish", min_consecutive=4), StopSettings(atr_buffer_k=0.0)
+    )
+    bullish_ber_wick(strategi_4, 3)
+    assert sinyal_break(strategi_4) is None
+    assert strategi_4.last_rejections == ["filter_heikin_ashi"]
+
+
+def test_observe_diabaikan_saat_filter_nonaktif():
+    strategi_aktif = StrategyEngine(entry_ha(), StopSettings(atr_buffer_k=0.0))
+    strategi_nonaktif = StrategyEngine(
+        EntrySettings(profiles=["structure_break"], structure_level="internal"),
+        StopSettings(atr_buffer_k=0.0),
+    )
+    naikkan_ha(strategi_aktif, 6)
+    naikkan_ha(strategi_nonaktif, 6)
+    sinyal_aktif = sinyal_break(strategi_aktif)
+    sinyal_nonaktif = sinyal_break(strategi_nonaktif)
+    assert sinyal_aktif is not None and sinyal_nonaktif is not None
+    assert sinyal_aktif.entry_price == sinyal_nonaktif.entry_price
+    assert sinyal_aktif.stop_price == sinyal_nonaktif.stop_price
+    assert "ha_streak" not in sinyal_nonaktif.meta
+
+
+def test_observe_ganda_tidak_mengubah_hasil():
+    strategi = StrategyEngine(entry_ha(), StopSettings(atr_buffer_k=0.0))
+    naikkan_ha(strategi, 6)
+    pertama = sinyal_break(strategi)
+    assert pertama is not None
+    naikkan_ha(strategi, 6)
+    kedua = sinyal_break(strategi)
+    assert kedua is not None
+    assert pertama == kedua
+    assert strategi.ha_tracker.streak("strong") == 5
+    assert strategi.ha_tracker.streak("bullish") == 5
+
+
+def test_observe_maju_tanpa_on_bar():
+    strategi = StrategyEngine(entry_ha(mode="strong", min_consecutive=2), StopSettings(atr_buffer_k=0.0))
+    naikkan_ha(strategi, 6)
+    assert strategi.ha_tracker.streak("strong") == 5
+    assert sinyal_break(strategi) is not None
+    bounce_ha(strategi)
+    assert sinyal_break(strategi, bar_index=101) is None
+    assert "filter_heikin_ashi" in strategi.last_rejections

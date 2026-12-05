@@ -29,6 +29,13 @@ total.
 - Strategi long-only dengan profil structure_break, ob_retest, mtf_confirm,
   filter opsional, SL awal berbasis struktur dikurangi buffer ATR, trailing
   breakeven termasuk fee lalu mode structure/atr/percent, SL hanya naik.
+- Filter konfirmasi entry opsional berbasis candle Heikin Ashi (HA),
+  default nonaktif. HA hanya menyaring entry setelah filter FVG dan tidak
+  pernah menggantikan candle asli: harga entry, SL, trailing, sizing, fill,
+  dan take profit tetap dari candle asli. Candle HA dihitung dari semua
+  candle tertutup termasuk saat posisi terbuka dan saat warmup; tracker
+  mengabaikan waktu candle yang sudah pernah diproses sehingga aman
+  terhadap pemrosesan ulang.
 - Risiko: sizing (ekuitas x risk_pct) / jarak SL dengan presisi pair dari
   bursa, batasan opsional (maks posisi, eksposur, loss harian, cooldown),
   kill switch pause/flatten.
@@ -94,6 +101,41 @@ python -m smcbot --mode live --config config/config.yaml
 Dashboard tampil otomatis di terminal interaktif; tambah `--headless` untuk
 mematikannya. Detail operasional, tombol dashboard, dan kontrol sinyal
 mengikuti bagian Fitur di atas; repo ini tidak menyertakan direktori `docs/`.
+
+## Filter Heikin Ashi
+
+Filter ini adalah konfirmasi tambahan, bukan pengganti harga. Candle HA
+dihitung dari candle asli dengan rumus:
+
+```
+ha_close = (o + h + l + c) / 4
+ha_open  = (ha_open_sebelumnya + ha_close_sebelumnya) / 2   (bar pertama: (o + c) / 2)
+ha_high  = max(h, ha_open, ha_close)
+ha_low   = min(l, ha_open, ha_close)
+```
+
+Candle HA disebut `bullish` bila `ha_close > ha_open` dan `strong` bila
+`bullish` sekaligus `ha_low >= ha_open` (tanpa lower wick HA). Arah
+"strong" lebih ketat sehingga sinyal lebih sedikit. Entry lolos bila
+`streak` (jumlah candle HA berurutan yang memenuhi mode, sampai dan
+termasuk bar sinyal) `>= min_consecutive`. Penolakan tercatat sebagai
+`filter_heikin_ashi` di `last_rejections`.
+
+```yaml
+entry:
+  filters:
+    heikin_ashi:
+      enabled: false
+      mode: strong
+      min_consecutive: 1
+```
+
+- `enabled` (bool, default `false`): `false` berarti perilaku identik
+  tanpa filter (dibuktikan tes backtest dan paritas baseline).
+- `mode` (`"bullish" | "strong"`, default `"strong"`).
+- `min_consecutive` (int 1-10, default 1): makin besar, makin ketat dan
+  makin telat karena HA memakai close bar berjalan sehingga tertinggal
+  dari candle asli.
 
 ## Kredensial
 

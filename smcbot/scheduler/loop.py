@@ -76,6 +76,21 @@ class PairWorker:
         self.last_spread_pct = 0.0
         self._trade_seq = 0
 
+    def _rollback_detector(self, selesai: int | None, bar_time: int) -> None:
+        """Kembalikan detector hanya ke bar yang SUDAH dikonsumsi engine.
+
+        Kegagalan SETELAH `engine.process_bar` sukses (mis. insert DB gagal)
+        membuat engine sudah memuat bar tersebut. Rollback ke sebelum batch
+        akan mengirim bar yang sama lagi sehingga engine menolak (bar_time
+        harus naik monoton) dan worker macet permanen. Di sini detector
+        dikembalikan ke bar yang gagal agar poll berikutnya melanjutkan dari
+        bar sesudahnya; sisa proses bar yang gagal (sinyal/entry) dilewati.
+        """
+        if self.engine.times and self.engine.times[-1] >= bar_time:
+            self.detector.last_time = bar_time
+        else:
+            self.detector.last_time = selesai
+
     def pair_state(self):
         return self.state.pair(self.params.pair)
 
@@ -97,8 +112,15 @@ class PairWorker:
                     row["close"],
                     row["volume"],
                 )
+                self.strategy.observe(
+                    row["time"],
+                    row["open"],
+                    row["high"],
+                    row["low"],
+                    row["close"],
+                )
             except Exception:
-                self.detector.last_time = selesai
+                self._rollback_detector(selesai, row["time"])
                 raise
             selesai = row["time"]
         minimum = max(self.engine.swing_length, 200) + 10
@@ -256,13 +278,16 @@ class PairWorker:
             try:
                 await self._on_closed_candle(candle)
             except Exception:
-                self.detector.last_time = selesai
+                self._rollback_detector(selesai, row["time"])
                 raise
             selesai = row["time"]
 
     async def _on_closed_candle(self, candle: Candle) -> None:
         update = self.engine.process_bar(
             candle.time, candle.open, candle.high, candle.low, candle.close, candle.volume
+        )
+        self.strategy.observe(
+            candle.time, candle.open, candle.high, candle.low, candle.close
         )
         snapshot = self.pair_state()
         snapshot.last_candle_time = candle.time
