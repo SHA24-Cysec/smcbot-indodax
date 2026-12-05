@@ -27,11 +27,24 @@ def tf_to_seconds(timeframe: str) -> int:
     return TF_SECONDS[timeframe]
 
 
-def smc_engine_kwargs(smc: SmcSettings) -> dict:
+def validate_fvg_timeframe(smc, chart_timeframe):
+    if not smc.fvg_enabled or smc.fvg_timeframe is None:
+        return
+    chart, target = tf_to_seconds(chart_timeframe), tf_to_seconds(smc.fvg_timeframe)
+    if target < chart or target % chart != 0:
+        raise ValueError("FVG timeframe harus >= chart dan kelipatan utuh chart")
+
+
+def smc_engine_kwargs(smc: SmcSettings, chart_timeframe: str | None = None) -> dict:
+    if chart_timeframe is not None:
+        validate_fvg_timeframe(smc, chart_timeframe)
+    elif smc.fvg_enabled and smc.fvg_timeframe is not None:
+        raise ValueError("timeframe chart diperlukan untuk validasi FVG")
     fvg_tf_seconds = None
     if smc.fvg_timeframe is not None:
         fvg_tf_seconds = tf_to_seconds(smc.fvg_timeframe)
     return {
+        "chart_timeframe_seconds": tf_to_seconds(chart_timeframe) if chart_timeframe else None,
         "swing_length": smc.swing_length,
         "internal_length": smc.internal_length,
         "eq_bars": smc.eq_bars,
@@ -39,6 +52,8 @@ def smc_engine_kwargs(smc: SmcSettings) -> dict:
         "ob_volatility_source": smc.ob_volatility_source,
         "ob_mitigation": smc.ob_mitigation,
         "max_order_blocks": smc.max_order_blocks,
+        "history_limit": smc.history_limit,
+        "max_fvg_gaps": smc.max_fvg_gaps,
         "confluence_filter": smc.confluence_filter,
         "strict_parity": smc.strict_parity,
         "fvg_enabled": smc.fvg_enabled,

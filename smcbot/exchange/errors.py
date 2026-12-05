@@ -19,3 +19,7 @@ class ApiResponseError(ExchangeError):
 
 class ApiValidationError(ExchangeError):
     pass
+
+
+class BuyAuthorizationDenied(ExchangeError):
+    """Local authorization denied before transport dispatch; no request was sent."""

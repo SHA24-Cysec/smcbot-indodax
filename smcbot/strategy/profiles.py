@@ -31,9 +31,14 @@ def _in_trading_hours(window: str | None, bar_time: int) -> bool:
     return minutes >= start or minutes <= end
 
 
+def entry_blocks(engine):
+    return (list(getattr(engine, "active_internal_order_blocks", engine.internal_order_blocks))
+            + list(getattr(engine, "active_swing_order_blocks", engine.swing_order_blocks)))
+
+
 def nearest_bullish_ob(engine, price: float) -> OrderBlock | None:
     best: OrderBlock | None = None
-    for block in list(engine.internal_order_blocks) + list(engine.swing_order_blocks):
+    for block in entry_blocks(engine):
         if block.bias != BULLISH or block.bar_low >= price:
             continue
         if best is None or block.bar_high > best.bar_high:
@@ -79,7 +84,8 @@ class StrategyEngine:
                 self._armed_ob in update.mitigated_internal_order_blocks
                 or self._armed_ob in update.mitigated_swing_order_blocks
             )
-            if mitigated or engine.swing_trend.bias == BEARISH:
+            if (mitigated or self._armed_ob not in entry_blocks(engine)
+                    or engine.swing_trend.bias == BEARISH):
                 self._armed_ob = None
                 self._armed_at = None
         bullish_breaks = [
@@ -89,7 +95,7 @@ class StrategyEngine:
             candidates = [
                 b
                 for b in update.new_internal_order_blocks + update.new_swing_order_blocks
-                if b.bias == BULLISH
+                if b.bias == BULLISH and b in entry_blocks(engine)
             ]
             block = candidates[0] if candidates else None
             if block is None:
@@ -107,11 +113,11 @@ class StrategyEngine:
             if profile == "structure_break":
                 matching = [b for b in bullish_breaks if self._scope_matches(b.scope)]
                 if matching:
-                    block = self._newest_bullish_block(update)
+                    block = self._newest_bullish_block(update, engine)
                     return "structure_break", block
             elif profile == "mtf_confirm":
                 if internal_breaks and self._swing_context_bullish(update, engine):
-                    block = self._newest_bullish_block(update)
+                    block = self._newest_bullish_block(update, engine)
                     return "mtf_confirm", block
             elif profile == "ob_retest":
                 trigger = self._check_ob_retest(update, candle)
@@ -119,9 +125,9 @@ class StrategyEngine:
                     return "ob_retest", trigger
         return None
 
-    def _newest_bullish_block(self, update: SmcUpdate) -> OrderBlock | None:
+    def _newest_bullish_block(self, update: SmcUpdate, engine) -> OrderBlock | None:
         for block in update.new_internal_order_blocks + update.new_swing_order_blocks:
-            if block.bias == BULLISH:
+            if block.bias == BULLISH and block in entry_blocks(engine):
                 return block
         return None
 
@@ -191,7 +197,7 @@ class StrategyEngine:
         return True
 
     def _has_nearby_bullish_fvg(self, engine, price: float, max_distance_pct: float) -> bool:
-        for gap in engine.fvg_gaps:
+        for gap in getattr(engine, "active_fvg_gaps", engine.fvg_gaps):
             if gap.bias != BULLISH:
                 continue
             distance_pct = (price - gap.top) / price * 100

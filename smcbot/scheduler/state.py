@@ -25,6 +25,7 @@ class PairState:
     risk_pct: float | None = None
     last_price: float | None = None
     change_24h_pct: float | None = None
+    volume_idr_24h: float | None = None
     pump_gain_pct: float | None = None
     pump_volume_multiple: float | None = None
     spread_pct: float | None = None

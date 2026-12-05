@@ -70,7 +70,7 @@ class BacktestRunner:
         engine_overrides: dict | None = None,
     ):
         self._params = pair_params
-        engine_kwargs = smc_engine_kwargs(smc_settings)
+        engine_kwargs = smc_engine_kwargs(smc_settings, pair_params.timeframe)
         engine_kwargs.update(engine_overrides or {})
         self._engine = SmcEngine(**engine_kwargs)
         self._strategy = StrategyEngine(pair_params.entry, pair_params.stop)

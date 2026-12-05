@@ -1,6 +1,6 @@
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import yaml
@@ -25,9 +25,9 @@ class SecretError(Exception):
 
 @dataclass(frozen=True)
 class Credentials:
-    api_key: str | None
-    api_secret: str | None
-    telegram_token: str | None
+    api_key: str | None = field(repr=False)
+    api_secret: str | None = field(repr=False)
+    telegram_token: str | None = field(repr=False)
 
     def require_trading(self) -> None:
         if not self.api_key or not self.api_secret:

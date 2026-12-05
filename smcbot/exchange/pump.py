@@ -59,7 +59,7 @@ class MetrikPump:
     pair: str
     last: float
     gain_window_pct: float
-    volume_multiple: float
+    volume_multiple: float | None
     vol_idr_24h: float
     gain_24h_pct: float | None
 

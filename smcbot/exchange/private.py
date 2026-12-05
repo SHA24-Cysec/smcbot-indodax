@@ -1,10 +1,17 @@
+import math
 import time
+from decimal import Decimal
 from typing import Any
 
 import httpx
 
-from smcbot.exchange.errors import ApiHttpError, ApiResponseError, ApiValidationError
-from smcbot.exchange.ratelimit import RateLimiter
+from smcbot.exchange.errors import (
+    ApiHttpError,
+    ApiResponseError,
+    ApiValidationError,
+    BuyAuthorizationDenied,
+)
+from smcbot.exchange.ratelimit import RateLimiter, shared_private_limiter
 from smcbot.exchange.resilience import TRANSIENT_HTTP_CODES
 from smcbot.exchange.signing import build_v2_payload, sign_v2_payload
 
@@ -28,15 +35,22 @@ def _coin_from_symbol(symbol: str) -> str:
 
 
 def _to_float(value: Any) -> float:
-    try:
-        return float(value)
-    except (TypeError, ValueError):
+    if value is None:
         return 0.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ApiValidationError("quantity response bukan angka") from exc
+    if isinstance(value, bool) or not math.isfinite(number) or number < 0:
+        raise ApiValidationError("quantity response tidak valid")
+    return number
 
 
 def _decimal_str(value: float) -> str:
-    text = f"{float(value):.10f}".rstrip("0").rstrip(".")
-    return text if text not in ("", "-0") else "0"
+    if not math.isfinite(value) or value <= 0:
+        raise ApiValidationError("decimal order tidak valid")
+    text = format(Decimal(str(value)), "f")
+    return text.rstrip("0").rstrip(".") if "." in text else text
 
 
 def _order_to_v1_shape(order: Any, coin: str) -> dict:
@@ -63,6 +77,7 @@ def _order_to_v1_shape(order: Any, coin: str) -> dict:
         result["price"] = price
     original = _to_float(order.get("origQty"))
     executed = _to_float(order.get("executedQty"))
+    result["executed_qty"] = executed
     result[f"order_{coin}"] = original
     result[f"remain_{coin}"] = max(0.0, original - executed)
     return result
@@ -72,15 +87,24 @@ def _account_to_v1_shape(data: Any) -> dict:
     balance: dict[str, float] = {}
     balance_hold: dict[str, float] = {}
     entries = data.get("balances") if isinstance(data, dict) else None
+    if not isinstance(entries, list):
+        raise ApiValidationError("account balances bukan list")
     if isinstance(entries, list):
         for entry in entries:
             if not isinstance(entry, dict):
-                continue
+                raise ApiValidationError("account balance bukan objek")
             asset = str(entry.get("asset", "")).lower()
-            if not asset:
-                continue
-            balance[asset] = _to_float(entry.get("free"))
-            balance_hold[asset] = _to_float(entry.get("locked"))
+            if not asset or asset in balance:
+                raise ApiValidationError("account asset tidak valid atau duplikat")
+            try:
+                free = float(entry["free"])
+                locked = float(entry["locked"])
+            except (KeyError, ValueError, TypeError) as exc:
+                raise ApiValidationError("account balance tidak valid") from exc
+            if not all(math.isfinite(v) and v >= 0 for v in (free, locked)):
+                raise ApiValidationError("account balance tidak finite atau negatif")
+            balance[asset] = free
+            balance_hold[asset] = locked
     result: dict[str, Any] = {"balance": balance, "balance_hold": balance_hold}
     if isinstance(data, dict):
         result["uid"] = data.get("uid")
@@ -100,6 +124,40 @@ def _api_error(response: httpx.Response) -> Exception:
     return ApiHttpError(response.status_code, response.text)
 
 
+def _validated_open_orders(data, pair=None):
+    if not isinstance(data, list):
+        raise ApiValidationError("open orders bukan list")
+    validated = []
+    seen = set()
+    for order in data:
+        if not isinstance(order, dict):
+            raise ApiValidationError("open order bukan mapping")
+        for key in ("symbol", "clientOrderId", "status", "side"):
+            if not isinstance(order.get(key), str) or not order[key].strip():
+                raise ApiValidationError(f"open order field {key} tidak valid")
+        if (order["side"] not in ("BUY", "SELL")
+                or order["status"] not in ("NEW", "PARTIALLY_FILLED")
+                or not str(order.get("orderId", "")).isdigit()
+                or int(order["orderId"]) <= 0
+                or any(order.get(key) is None for key in ("origQty", "executedQty"))):
+            raise ApiValidationError("open order state/identifier/quantity tidak valid")
+        original = _to_float(order["origQty"])
+        executed = _to_float(order["executedQty"])
+        if original <= 0 or executed > original:
+            raise ApiValidationError("open order quantity bounds tidak valid")
+        symbol = order["symbol"].upper()
+        if not symbol.isascii() or not symbol.isalnum():
+            raise ApiValidationError("open order symbol tidak valid")
+        if pair is not None and symbol != _to_symbol(pair):
+            raise ApiValidationError("open order symbol mismatch")
+        identity = (symbol, str(order["orderId"]))
+        if identity in seen:
+            raise ApiValidationError("open order duplikat")
+        seen.add(identity)
+        validated.append(order)
+    return validated
+
+
 class PrivateClient:
     def __init__(
         self,
@@ -109,15 +167,17 @@ class PrivateClient:
         timeout: float = 15.0,
         base_url: str = BASE_URL,
         rate_limiter: RateLimiter | None = None,
+        buy_authorizer=None,
     ):
         if not api_key or not api_secret:
             raise ValueError("api_key dan api_secret wajib diisi")
+        self._buy_authorizer = buy_authorizer
         self._api_key = api_key
         self._api_secret = api_secret
         self._recv_window_ms = recv_window_ms
         self._client = httpx.AsyncClient(timeout=timeout)
-        self._base_url = base_url
-        self._limiter = rate_limiter or RateLimiter()
+        self._base_url = base_url.rstrip("/")
+        self._limiter = rate_limiter
         self._time_offset_ms = 0
 
     async def close(self) -> None:
@@ -137,7 +197,29 @@ class PrivateClient:
         limiter_name: str = "tapi:general",
         limiter_rate: float = RL_GENERAL_PER_SEC,
     ) -> Any:
-        await self._limiter.acquire(limiter_name, limiter_rate, limiter_rate)
+        method = http_method.upper()
+        known = {("POST", "/api/v2/order"), ("DELETE", "/api/v2/order"),
+                 ("GET", "/api/v2/order"), ("GET", "/api/v2/openOrders"),
+                 ("GET", "/api/v2/account"), ("GET", "/api/v2/myTrades"),
+                 ("GET", "/api/v2/order/histories")}
+        if (method, path) not in known:
+            raise ApiValidationError("endpoint quota tidak diketahui")
+        rules = [(f"ip:{self._base_url}:{method}:{path}", 300, 60.0)]
+        if method == "POST" and path == "/api/v2/order":
+            symbol = str((params or {}).get("symbol", "")).upper()
+            if not symbol:
+                raise ApiValidationError("quota create memerlukan symbol")
+            rules.append((f"create:{self._base_url}:{symbol}", 20, 1.0))
+        if method == "DELETE" and path == "/api/v2/order":
+            rules.append((f"cancel:{self._base_url}", 30, 1.0))
+        if self._limiter is not None:
+            await self._limiter.acquire(limiter_name, limiter_rate, limiter_rate)
+        quota = shared_private_limiter()
+        await quota.acquire_windows(rules)
+        if (method == "POST" and path == "/api/v2/order"
+                and str((params or {}).get("side", "")).upper() == "BUY"
+                and self._buy_authorizer is not None and not self._buy_authorizer()):
+            raise BuyAuthorizationDenied("buy authorization revoked before dispatch")
         payload = build_v2_payload(
             params or {}, self._timestamp_ms(), self._recv_window_ms
         )
@@ -154,6 +236,14 @@ class PrivateClient:
             response = await self._client.request(
                 http_method, f"{url}?{payload}", headers=headers
             )
+        if response.status_code == 429:
+            try:
+                delay = float(response.headers.get("Retry-After", "60"))
+            except ValueError:
+                delay = 60.0
+            if not math.isfinite(delay) or delay <= 0:
+                delay = 60.0
+            quota.defer(delay)
         if response.status_code != 200:
             raise _api_error(response)
         try:
@@ -179,6 +269,9 @@ class PrivateClient:
         client_order_id: str | None = None,
         time_in_force: str | None = None,
     ) -> dict:
+        for value in (price, idr_amount, base_amount):
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                raise ApiValidationError("parameter order harus finite positif")
         if side not in ("buy", "sell"):
             raise ValueError("side harus buy atau sell")
         if order_type not in ("limit", "market"):
@@ -203,6 +296,8 @@ class PrivateClient:
                 if idr_amount is None:
                     raise ValueError("market buy butuh idr_amount")
                 params["quoteOrderQty"] = int(round(idr_amount))
+                if params["quoteOrderQty"] <= 0:
+                    raise ApiValidationError("quoteOrderQty dibulatkan nol")
             else:
                 if base_amount is None:
                     raise ValueError("limit buy butuh base_amount")
@@ -223,13 +318,9 @@ class PrivateClient:
     async def open_orders(self, pair: str | None = None) -> dict:
         params = {"symbol": _to_symbol(pair)} if pair else {}
         data = await self._request("GET", "/api/v2/openOrders", params)
-        orders = data if isinstance(data, list) else []
-        converted = [
-            _order_to_v1_shape(order, _coin_from_symbol(str(order.get("symbol", ""))))
-            for order in orders
-            if isinstance(order, dict)
-        ]
-        return {"orders": converted}
+        orders = _validated_open_orders(data, pair)
+        return {"orders": [_order_to_v1_shape(order, _coin_from_symbol(order["symbol"]))
+                           for order in orders]}
 
     async def get_order(self, pair: str, order_id: int | str) -> dict:
         data = await self._request(
@@ -260,9 +351,9 @@ class PrivateClient:
 
     async def _find_open_order(self, client_order_id: str) -> dict | None:
         data = await self._request("GET", "/api/v2/openOrders", {})
-        orders = data if isinstance(data, list) else []
+        orders = _validated_open_orders(data)
         for order in orders:
-            if isinstance(order, dict) and order.get("clientOrderId") == client_order_id:
+            if order["clientOrderId"] == client_order_id:
                 return order
         return None
 

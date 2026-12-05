@@ -95,16 +95,14 @@ async def startup_checks(settings: AppSettings, logger: EventLogger) -> int:
             scanner = settings.scanner
             batas = f"Rp{scanner.min_volume_idr_24h:,.0f}".replace(",", ".")
             print(
-                "Scanner pump: gain >= "
-                f"{scanner.pump_min_gain_pct}% dalam {scanner.pump_window_minutes} menit, "
-                f"volume >= {scanner.pump_min_volume_multiple}x laju 24 jam, "
+                "Watchlist 24H: gain >= "
+                f"{scanner.pump_min_gain_pct}% dalam 24 jam, "
                 f"gain 24 jam <= {scanner.pump_max_gain_24h_pct}%, "
                 f"volume 24 jam >= {batas}"
             )
             print(
-                f"Scan tiap {scanner.scan_interval_seconds} detik, warmup satu jendela "
-                f"({scanner.pump_window_minutes} menit) sebelum deteksi pertama; "
-                "jumlah pair hasil deteksi tidak dibatasi"
+                f"Scan tiap {scanner.scan_interval_seconds} detik, tanpa warmup snapshot lokal; "
+                f"maksimum {scanner.max_active_pairs} worker aktif; kandidat bukan sinyal buy"
             )
             print(f"Stablecoin dikecualikan: {', '.join(scanner.exclude_coins)}")
             print(

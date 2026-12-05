@@ -35,7 +35,7 @@ STABLECOIN_DEFAULT = (
 
 
 class StrictModel(BaseModel):
-    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+    model_config = ConfigDict(extra="forbid", validate_assignment=True, allow_inf_nan=False)
 
 
 class SmcSettings(StrictModel):
@@ -46,6 +46,8 @@ class SmcSettings(StrictModel):
     ob_volatility_source: Literal["atr", "range"] = "atr"
     ob_mitigation: Literal["close", "highlow"] = "close"
     max_order_blocks: int = Field(default=100, ge=1, le=1000)
+    history_limit: int = Field(default=10000, ge=501, le=100000)
+    max_fvg_gaps: int = Field(default=1000, ge=1, le=10000)
     confluence_filter: bool = False
     fvg_enabled: bool = False
     fvg_auto_threshold: bool = True
@@ -149,7 +151,7 @@ class ExecutionSettings(StrictModel):
     price_poll_interval_sec: float = Field(default=5.0, ge=0.5, le=300.0)
     candle_poll_interval_sec: float = Field(default=20.0, ge=1.0, le=600.0)
     recv_window_ms: int = Field(default=5000, ge=1000, le=60000)
-    deadman_switch_enabled: bool = False
+    deadman_switch_enabled: bool = True
     deadman_countdown_ms: int = Field(default=60000, ge=10000, le=600000)
     heartbeat_interval_sec: int = Field(default=30, ge=5, le=300)
     paper: PaperSettings = Field(default_factory=PaperSettings)
@@ -175,6 +177,7 @@ class ScannerSettings(StrictModel):
     pump_release_after_scans: int = Field(default=5, ge=1, le=1000)
     pump_cooldown_minutes: int = Field(default=30, ge=0, le=1440)
     pump_start_concurrency: int = Field(default=3, ge=1, le=50)
+    max_active_pairs: int = Field(default=32, ge=1, le=1000)
     exclude_coins: list[str] = Field(default_factory=lambda: list(STABLECOIN_DEFAULT))
     exclude_pairs: list[str] = Field(default_factory=list)
 
@@ -186,8 +189,8 @@ class ScannerSettings(StrictModel):
             if lama:
                 raise ValueError(
                     f"kunci scanner {', '.join(sorted(lama))} sudah dihapus: watchlist "
-                    "otomatis berbasis top volume diganti deteksi pump. Hapus kunci itu "
-                    "lalu pakai scan_interval_seconds dan pump_window_minutes; lihat "
+                    "otomatis sekarang berbasis kenaikan 24H. Hapus kunci itu "
+                    "lalu pakai scan_interval_seconds dan pump_min_gain_pct (24H); lihat "
                     "README bagian migrasi scanner"
                 )
         return data
@@ -198,12 +201,10 @@ class ScannerSettings(StrictModel):
         return [item.strip().lower() for item in v if item.strip()]
 
     @model_validator(mode="after")
-    def _jendela_cukup_untuk_snapshot(self) -> "ScannerSettings":
-        if self.pump_window_minutes * 60 < 2 * self.scan_interval_seconds:
-            raise ValueError(
-                "pump_window_minutes terlalu pendek dibanding scan_interval_seconds: "
-                "jendela butuh minimal 2 siklus scan agar gain jendela terukur"
-            )
+    def _rentang_gain_24h(self) -> "ScannerSettings":
+        """Daily selection uses existing gain keys; old window/ratio keys are inert."""
+        if self.pump_max_gain_24h_pct < self.pump_min_gain_pct:
+            raise ValueError("pump_max_gain_24h_pct harus >= pump_min_gain_pct (basis 24h)")
         return self
 
 
@@ -248,6 +249,12 @@ class AppSettings(StrictModel):
 
     @model_validator(mode="after")
     def _butuh_sumber_pair(self) -> "AppSettings":
+        from smcbot.settings.resolve import effective_pair_params, validate_fvg_timeframe
+        for pair in self.pairs:
+            if pair.enabled:
+                validate_fvg_timeframe(self.smc, effective_pair_params(self, pair).timeframe)
+        if self.scanner.enabled:
+            validate_fvg_timeframe(self.smc, self.scanner.timeframe)
         if not self.pairs and not self.scanner.enabled:
             raise ValueError(
                 "daftar pairs kosong dan scanner.enabled false, tiada pair untuk dipantau"

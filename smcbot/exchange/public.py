@@ -14,6 +14,8 @@ PRICE_KEY_PATTERN = re.compile(r"^[a-z0-9]+_?idr$")
 
 
 def _ensure_finite_number(value: Any, field: str) -> float:
+    if isinstance(value, bool):
+        raise ApiValidationError(f"field {field} bukan angka")
     try:
         number = float(value)
     except (TypeError, ValueError) as exc:
@@ -36,6 +38,13 @@ def validate_candles(raw: Any) -> list[dict]:
             if field not in item:
                 raise ApiValidationError(f"candle tanpa field {field}")
             candle[field.lower()] = _ensure_finite_number(item[field], field)
+        if candle["time"] < 0 or not candle["time"].is_integer():
+            raise ApiValidationError("timestamp candle tidak valid")
+        if (any(candle[k] <= 0 for k in ("open", "high", "low", "close"))
+                or candle["volume"] < 0
+                or not candle["low"] <= candle["open"] <= candle["high"]
+                or not candle["low"] <= candle["close"] <= candle["high"]):
+            raise ApiValidationError("OHLCV candle tidak valid")
         candle["time"] = int(candle["time"])
         if candle["low"] > candle["high"]:
             raise ApiValidationError("candle dengan low > high")

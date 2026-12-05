@@ -24,6 +24,7 @@ EVENT_TYPES = (
     "API_ERROR",
     "CIRCUIT_OPEN",
     "KILL_SWITCH",
+    "DEADMAN",
 )
 
 LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
@@ -114,3 +115,28 @@ class EventLogger:
             if src.exists():
                 src.replace(dst)
         self._path.replace(self._path.with_suffix(self._path.suffix + ".1"))
+
+
+class SafetyLogger:
+    """Logging is not a prerequisite for settling exchange inventory.
+
+    Failure pauses entries, leaves exits operational and records a sticky in-memory alarm.
+    """
+    def __init__(self, logger, kill_switch):
+        self._logger = logger
+        self._kill = kill_switch
+        self.failed = False
+
+    def __getattr__(self, name):
+        return getattr(self._logger, name)
+
+    def log(self, *args, **kwargs):
+        try:
+            return self._logger.log(*args, **kwargs)
+        except Exception:
+            self.failed = True
+            try:
+                self._kill.pause_entries()
+            except Exception:
+                self.persistence_failed = True
+            return None

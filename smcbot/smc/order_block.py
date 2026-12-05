@@ -11,7 +11,8 @@ def store_order_block(
     bias: int,
     max_blocks: int,
 ) -> OrderBlock | None:
-    if pivot_bar_index < 0 or pivot_bar_index >= bar_index:
+    if (pivot_bar_index < getattr(parsed_highs, "base_index", 0)
+            or pivot_bar_index >= bar_index):
         return None
     if bias == BEARISH:
         window = parsed_highs[pivot_bar_index:bar_index]
@@ -34,6 +35,7 @@ def mitigate_order_blocks(
     low: float,
     mitigation: str,
 ) -> list[OrderBlock]:
+    """Legacy visual removal order only; entry authorization uses engine active zones."""
     bearish_source = close if mitigation == "close" else high
     bullish_source = close if mitigation == "close" else low
     removed: list[OrderBlock] = []

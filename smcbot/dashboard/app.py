@@ -303,12 +303,12 @@ class DashboardApp(App):
         table.add_column("Internal")
         table.add_column("Status")
         table.add_column("Sinyal")
-        table.add_column("Gain%", justify="right")
-        table.add_column("VolX", justify="right")
+        table.add_column("Gain24H%", justify="right")
+        table.add_column("Vol24H IDR", justify="right")
         for pair, ps in sorted(self.state.pairs.items()):
             swing = bias_label(ps.swing_bias)
             internal = bias_label(ps.internal_bias)
-            gain = format_pct(ps.pump_gain_pct)
+            gain = format_pct(ps.change_24h_pct)
             table.add_row(
                 Text(pair, style=f"bold {CYAN}"),
                 Text(label_timeframe(ps.timeframe), style=BIRU),
@@ -317,8 +317,8 @@ class DashboardApp(App):
                 Text(internal, style=warna_bias(internal)),
                 Text(ps.status, style=HIJAU_TEKS),
                 Text(ps.last_signal or "-", style=MAGENTA if ps.last_signal else ABU_REDUP),
-                Text(gain, style=warna_gain(ps.pump_gain_pct)),
-                Text(format_ratio(ps.pump_volume_multiple), style=warna_gain(ps.pump_gain_pct)),
+                Text(gain, style=warna_gain(ps.change_24h_pct)),
+                Text(format_price(ps.volume_idr_24h), style=PUTIH),
             )
         return table
 

@@ -34,10 +34,13 @@ async def watchdog_loop(
     logger,
     stop_event: asyncio.Event,
     notifier=None,
+    kill_switch=None,
 ) -> None:
     alerted: set[str] = set()
     while not stop_event.is_set():
         stale = heartbeat.stale(stale_after_sec)
+        if stale and kill_switch is not None:
+            kill_switch.pause_entries()
         for name in stale:
             if name not in alerted:
                 alerted.add(name)
@@ -61,6 +64,8 @@ async def cancel_bot_orders(
     private_client,
     logger,
     pairs: list[str] | None = None,
+    known_client_ids: set[str] | None = None,
+    strict: bool = False,
 ) -> int:
     try:
         result = await private_client.open_orders()
@@ -70,8 +75,14 @@ async def cancel_bot_orders(
             {"deadman": f"gagal_baca_open_orders: {exc}"},
             level="WARNING",
         )
+        if strict:
+            raise RuntimeError("deadman open orders unknown") from exc
         return 0
-    orders = result.get("orders", []) if isinstance(result, dict) else []
+    if not isinstance(result, dict) or not isinstance(result.get("orders"), list):
+        if strict:
+            raise RuntimeError("deadman malformed open orders")
+        return 0
+    orders = result["orders"]
     wanted = {_to_symbol(pair) for pair in pairs} if pairs else None
     dibatalkan = 0
     for order in orders:
@@ -82,6 +93,8 @@ async def cancel_bot_orders(
             not isinstance(client_order_id, str)
             or not client_order_id.startswith(PREFIX_BOT)
         ):
+            continue
+        if known_client_ids is not None and client_order_id not in known_client_ids:
             continue
         symbol = str(order.get("symbol", "")).upper()
         if wanted is not None and symbol not in wanted:
@@ -108,19 +121,34 @@ async def deadman_loop(
     check_interval_sec: float,
     logger,
     stop_event: asyncio.Event,
+    kill_switch=None,
+    repository=None,
 ) -> None:
     alerted: set[str] = set()
     while not stop_event.is_set():
         stale = set(heartbeat.stale(stale_after_sec))
-        for name in sorted(stale - alerted):
-            dibatalkan = await cancel_bot_orders(private_client, logger, pairs=[name])
+        for name in sorted(stale):
+            if kill_switch is not None:
+                kill_switch.pause_entries()
+            known = None if repository is None else {
+                attempt["client_order_id"] for root in repository.fetch_pending_orders()
+                for attempt in repository.fetch_attempts(root["client_order_id"])
+            }
+            try:
+                dibatalkan = await cancel_bot_orders(
+                    private_client, logger, pairs=[name], known_client_ids=known, strict=True
+                )
+            except Exception:
+                logger.log("DEADMAN", {"pair": name, "status": "unknown_retry"}, level="ERROR")
+                continue
             alerted.add(name)
             logger.log(
                 "DEADMAN",
                 {
                     "aksi": "cancel_order_worker_macet",
                     "pair": name,
-                    "dibatalkan": dibatalkan,
+                    "cancel_requests": dibatalkan,
+                    "status": "unconfirmed_reconcile_required",
                 },
                 level="ERROR",
             )

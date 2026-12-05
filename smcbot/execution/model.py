@@ -4,6 +4,7 @@ STATUS_FILLED = "filled"
 STATUS_PARTIAL = "partial"
 STATUS_REJECTED = "rejected"
 STATUS_CANCELLED = "cancelled"
+STATUS_UNKNOWN = "unknown"
 
 
 @dataclass(frozen=True)

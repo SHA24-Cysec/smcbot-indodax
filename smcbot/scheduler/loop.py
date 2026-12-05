@@ -2,6 +2,7 @@ import asyncio
 import contextlib
 import math
 import time
+import uuid
 
 from smcbot.exchange.candles import fetch_candles_chunked
 from smcbot.exchange.resilience import CircuitBreaker, is_transient, with_retry
@@ -14,6 +15,14 @@ from smcbot.strategy.profiles import StrategyEngine
 
 WARMUP_BARS = 300
 WARMUP_RETRY_SEC = 30.0
+SAFETY_IO_TIMEOUT_SEC = 30.0
+
+
+def entry_authorized(worker):
+    kill = getattr(worker, "kill_switch", None)
+    stop = getattr(worker, "_stop_event", None)
+    return not ((kill is not None and kill.entries_blocked)
+                or (stop is not None and stop.is_set()))
 
 
 class CandleCloseDetector:
@@ -71,6 +80,7 @@ class PairWorker:
         self.detector = CandleCloseDetector(self.tf_seconds)
         self.breaker = CircuitBreaker()
         self.tracker: PositionTracker | None = None
+        self.pending_client_order_id: str | None = None
         self.entry_order_pk: int | None = None
         self.entry_cost_quote = 0.0
         self.last_spread_pct = 0.0
@@ -141,6 +151,7 @@ class PairWorker:
         self.pair_state().risk_pct = self.params.risk_pct
 
     def _restore_position(self, row) -> None:
+        previous = self.tracker
         position = Position(
             position_id=row["position_id"],
             pair=row["pair"],
@@ -155,6 +166,9 @@ class PairWorker:
         position.trailing_active = bool(row["trailing_active"])
         self.entry_cost_quote = float(row["quote_spent"] or 0.0)
         self.tracker = PositionTracker(position, self.params.trailing, self.params.exit)
+        if previous is not None and previous.position.position_id == position.position_id:
+            position.highest_close = previous.position.highest_close
+            position.bars_held = previous.position.bars_held
         snapshot = self.pair_state()
         snapshot.position_id = position.position_id
         snapshot.position_entry = position.entry_price
@@ -182,6 +196,17 @@ class PairWorker:
             )
 
     async def run(self, stop_event: asyncio.Event) -> None:
+        self._stop_event = stop_event
+        try:
+            await self._run_loop(stop_event)
+        finally:
+            tasks = list(getattr(self, "_safety_tasks", {}).values())
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _run_loop(self, stop_event: asyncio.Event) -> None:
         self.adopt_open_positions()
         while not stop_event.is_set():
             try:
@@ -240,7 +265,64 @@ class PairWorker:
         except TimeoutError:
             pass
 
+    def _safety_fault(self, operation, exc):
+        try:
+            self.kill_switch.pause_entries()
+        except Exception:
+            self.state.connected = False
+        self.logger.log("API_ERROR", {"operation": operation,
+                                      "error_type": type(exc).__name__,
+                                      "aksi": "entries_paused_price_monitor_continues"},
+                        level="ERROR", pair=self.params.pair)
+
+    async def _background_step(self, name, operation):
+        if not hasattr(self, "_safety_tasks"):
+            self._safety_tasks, self._safety_retry_at, self._safety_failures = {}, {}, {}
+        tasks = self._safety_tasks
+        task = tasks.get(name)
+        if task is None:
+            if time.monotonic() < self._safety_retry_at.get(name, 0):
+                return False
+            async def bounded():
+                async with asyncio.timeout(SAFETY_IO_TIMEOUT_SEC):
+                    await operation()
+            tasks[name] = task = asyncio.create_task(bounded(), name=f"{name}-{self.params.pair}")
+            await asyncio.sleep(0)
+        if not task.done():
+            return False
+        tasks.pop(name, None)
+        if task.cancelled():
+            self._safety_fault(name, RuntimeError("background operation cancelled; status unknown"))
+            return False
+        try:
+            task.result()
+        except Exception as exc:
+            failures = self._safety_failures.get(name, 0) + 1
+            self._safety_failures[name] = failures
+            self._safety_retry_at[name] = time.monotonic() + min(30, 2 ** min(failures, 5))
+            self._safety_fault(name, exc)
+            return False
+        self._safety_failures[name] = 0
+        return True
+
     async def _poll_price(self) -> None:
+        if getattr(self, "pending_client_order_id", None) and self.mode == "live":
+            reconciled = await self._background_step(
+                "recovery", lambda: self.execution.recover_pending(self.info)
+            )
+            try:
+                pending = [row for row in self.repo.fetch_pending_orders()
+                           if row["pair"] == self.params.pair]
+                self._refresh_recovered_inventory()
+                events = self.repo.fetch_realized_events()
+                self.state.pnl_today = self.limits.seed_from_closed_trades(events, int(time.time()))
+                self.state.pnl_total = sum(float(row["realized_pnl"]) for row in events)
+                if (reconciled and not pending
+                        and self.pending_client_order_id != "startup-quarantine"):
+                    self.pending_client_order_id = None
+                    self.entry_slots.lepas(self.params.pair)
+            except Exception as exc:
+                self._safety_fault("inventory_refresh", exc)
         start = time.monotonic()
         ticker = await self.public.ticker(self.info.id)
         self.state.api_latency_ms = (time.monotonic() - start) * 1000
@@ -255,6 +337,10 @@ class PairWorker:
             self.last_spread_pct = (sell - buy) / sell * 100
             snapshot.spread_pct = self.last_spread_pct
         if self.tracker is not None and not self.tracker.closed:
+            requested = self.repo.fetch_exit_request(self.tracker.position.position_id)
+            if requested is not None:
+                await self._exit_position(last, requested["reason"], "persistent_exit_request")
+                return
             if self.kill_switch.flatten_requested:
                 await self._exit_position(last, EXIT_MANUAL, "kill_switch")
                 return
@@ -384,15 +470,36 @@ class PairWorker:
         return True
 
     async def _open_position(self, signal) -> None:
+        if getattr(self, "pending_client_order_id", None) or not entry_authorized(self):
+            return
         slots = self.entry_slots
         async with slots.lock:
             balance = await self.execution.get_balance_idr()
+            if not entry_authorized(self):
+                return
             open_rows = self.repo.fetch_open_positions()
             open_summary = [
                 (row["pair"], float(row["quantity"]) * float(row["entry_price"]))
                 for row in open_rows
             ]
-            open_summary.extend(slots.ringkas())
+            reservations = dict(slots.ringkas())
+            persisted = {}
+            for order in self.repo.fetch_pending_orders():
+                if order["side"] != "buy":
+                    continue
+                value = order["quote_amount"]
+                if value is None:
+                    value = float(order["quantity"] or 0) * float(order["price"] or 0)
+                value = float(value)
+                if not math.isfinite(value) or value <= 0:
+                    self.logger.log("RISK_BLOCK", {"alasan": "pending_budget_unknown"},
+                                    pair=self.params.pair)
+                    return
+                persisted[order["pair"]] = persisted.get(order["pair"], 0) + value
+            for pair, value in persisted.items():
+                reservations[pair] = max(reservations.get(pair, 0), value)
+            open_summary.extend(reservations.items())
+            available = balance - sum(reservations.values())
             equity = self.state.equity_idr or balance
             allowed, reason = self.limits.check_entry(
                 self.params.pair, int(time.time()), open_summary, equity
@@ -408,7 +515,7 @@ class PairWorker:
                     risk_pct=self.params.risk_pct,
                     entry_price=signal.entry_price,
                     stop_price=signal.stop_price,
-                    balance_quote=balance,
+                    balance_quote=available,
                     qty_increment=self.info.quantity_increment,
                     min_qty=self.info.trade_min_traded_currency,
                     min_quote=self.info.trade_min_base_currency,
@@ -422,9 +529,18 @@ class PairWorker:
                     pair=self.params.pair,
                 )
                 return
+            allowed, reason = self.limits.check_entry(
+                self.params.pair, int(time.time()), open_summary, equity,
+                candidate_quote=sizing.quote_cost,
+            )
+            if not allowed:
+                self.logger.log("RISK_BLOCK", {"alasan": reason}, pair=self.params.pair)
+                return
             slots.isi(self.params.pair, sizing.quote_cost)
         try:
                 if not await self._lolos_guard_entry(sizing.quantity * signal.entry_price):
+                    return
+                if not entry_authorized(self):
                     return
                 if sizing.capped_by_balance:
                     self.logger.log(
@@ -437,9 +553,11 @@ class PairWorker:
                         level="WARNING",
                         pair=self.params.pair,
                     )
+                if not entry_authorized(self):
+                    return
                 self._trade_seq += 1
                 position_id = (
-                    f"{self.mode[0]}-{self.params.pair}-{int(time.time())}-{self._trade_seq}"
+                    f"{self.mode[0]}-{self.params.pair}-{uuid.uuid4().hex}"
                 )
                 client_order_id = f"smc-{position_id[-28:]}"
                 order_pk = self.repo.insert_order(
@@ -453,6 +571,11 @@ class PairWorker:
                     sizing.quote_cost,
                     "sent",
                 )
+                self.pending_client_order_id = client_order_id
+                self.repo.set_order_context(order_pk, {
+                    "stop": signal.stop_price, "bar_time": signal.bar_time,
+                    "ref_price": signal.entry_price,
+                })
                 self.logger.log(
                     "ORDER_SENT",
                     {
@@ -464,6 +587,10 @@ class PairWorker:
                     pair=self.params.pair,
                     position_id=position_id,
                 )
+                if not entry_authorized(self):
+                    self.repo.update_order(order_pk, "cancelled", None)
+                    self.pending_client_order_id = None
+                    return
                 try:
                     outcome = await self.execution.buy(
                         self.info, sizing.quantity, signal.entry_price, client_order_id
@@ -480,6 +607,8 @@ class PairWorker:
                     return
                 if outcome.status not in (STATUS_FILLED, STATUS_PARTIAL) or outcome.filled_qty <= 0:
                     self.repo.update_order(order_pk, outcome.status, outcome.exchange_order_id)
+                    if outcome.status in ("cancelled", "rejected"):
+                        self.pending_client_order_id = None
                     self.logger.log(
                         "ORDER_REJECTED",
                         {"alasan": outcome.reason, "status": outcome.status},
@@ -488,15 +617,10 @@ class PairWorker:
                         position_id=position_id,
                     )
                     return
-                self.repo.update_order(order_pk, outcome.status, outcome.exchange_order_id)
-                self.repo.insert_fill(
-                    order_pk,
-                    position_id,
-                    self.params.pair,
-                    outcome.avg_price,
-                    outcome.filled_qty,
-                    outcome.fee_quote,
+                self.repo.settle_entry(
+                    order_pk, position_id, self.params.pair, outcome, signal.stop_price
                 )
+                self.pending_client_order_id = None
                 self.entry_cost_quote = outcome.quote_amount + outcome.fee_quote
                 position = Position(
                     position_id=position_id,
@@ -511,15 +635,6 @@ class PairWorker:
                     profile=signal.profile,
                 )
                 self.tracker = PositionTracker(position, self.params.trailing, self.params.exit)
-                self.repo.insert_position(
-                    position_id,
-                    self.params.pair,
-                    outcome.avg_price,
-                    outcome.filled_qty,
-                    self.entry_cost_quote,
-                    signal.stop_price,
-                    position.r_distance,
-                )
                 self.logger.log(
                     "ORDER_FILLED",
                     {
@@ -546,7 +661,8 @@ class PairWorker:
                 snapshot.position_r = 0.0
                 snapshot.trailing_active = False
         finally:
-            slots.lepas(self.params.pair)
+            if not getattr(self, "pending_client_order_id", None):
+                slots.lepas(self.params.pair)
 
     async def _handle_action(self, action, reference_price: float) -> None:
         if self.tracker is None:
@@ -577,10 +693,18 @@ class PairWorker:
     async def _exit_position(self, reference_price: float, reason: str, label: str) -> None:
         if self.tracker is None:
             return
+        self.tracker.closed = False
+        if getattr(self, "pending_client_order_id", None):
+            self.repo.request_exit(self.tracker.position.position_id, reference_price, reason)
+            self.tracker.closed = False
+            await self._background_step(
+                "cancel_pending_buys", lambda: self.execution.cancel_pending_buys(self.info)
+            )
+            return
         position = self.tracker.position
-        self.tracker.closed = True
+        self.tracker.closed = False
         self._trade_seq += 1
-        client_order_id = f"smx-{position.position_id[-26:]}-{self._trade_seq}"
+        client_order_id = f"smx-{uuid.uuid4().hex[:30]}"
         order_pk = self.repo.insert_order(
             position.position_id,
             self.params.pair,
@@ -592,6 +716,7 @@ class PairWorker:
             None,
             "sent",
         )
+        self.pending_client_order_id = client_order_id
         self.logger.log(
             "ORDER_SENT",
             {"side": "sell", "qty": position.quantity, "alasan": label},
@@ -614,6 +739,8 @@ class PairWorker:
             self.tracker.closed = False
             return
         if outcome.status not in (STATUS_FILLED, STATUS_PARTIAL) or outcome.filled_qty <= 0:
+            if outcome.status in ("cancelled", "rejected"):
+                self.pending_client_order_id = None
             self.repo.update_order(order_pk, outcome.status, outcome.exchange_order_id)
             self.logger.log(
                 "ORDER_REJECTED",
@@ -624,38 +751,61 @@ class PairWorker:
             )
             self.tracker.closed = False
             return
-        self.repo.update_order(order_pk, outcome.status, outcome.exchange_order_id)
-        self.repo.insert_fill(
-            order_pk,
-            position.position_id,
-            self.params.pair,
-            outcome.avg_price,
-            outcome.filled_qty,
-            outcome.fee_quote,
-        )
+        if outcome.filled_qty > position.quantity + 1e-12:
+            self.repo.update_order(order_pk, "unknown", outcome.exchange_order_id)
+            self.tracker.closed = False
+            return
+        sold = min(outcome.filled_qty, position.quantity)
+        fraction = sold / position.quantity
+        allocated_cost = self.entry_cost_quote * fraction
+        remaining = max(0.0, position.quantity - sold)
+        remaining_cost = self.entry_cost_quote - allocated_cost
         proceeds = outcome.quote_amount - outcome.fee_quote
-        pnl = proceeds - self.entry_cost_quote
-        self.repo.close_position(position.position_id, reason, pnl)
-        self.limits.on_trade_closed(int(time.time()), pnl)
-        self.logger.log(
-            "EXIT",
-            {
-                "alasan": reason,
-                "harga": outcome.avg_price,
-                "qty": outcome.filled_qty,
-                "pnl": pnl,
-            },
-            pair=self.params.pair,
-            position_id=position.position_id,
-        )
+        pnl = proceeds - allocated_cost
+        self.repo.settle_exit(order_pk, position.position_id, self.params.pair, outcome,
+                              remaining, remaining_cost, pnl, reason)
+        self.pending_client_order_id = None
+        position.quantity = remaining
+        self.entry_cost_quote = remaining_cost
         self.state.pnl_total += pnl
         self.state.pnl_today += pnl
         snapshot = self.pair_state()
-        snapshot.position_id = None
-        snapshot.position_entry = None
-        snapshot.position_sl = None
-        snapshot.position_qty = None
-        snapshot.position_r = None
-        snapshot.trailing_active = False
-        self.tracker = None
-        self.entry_cost_quote = 0.0
+        if remaining > 0:
+            self.tracker.closed = False
+            snapshot.position_qty = remaining
+        else:
+            snapshot.position_id = None
+            snapshot.position_entry = None
+            snapshot.position_sl = None
+            snapshot.position_qty = None
+            snapshot.position_r = None
+            snapshot.trailing_active = False
+            self.tracker = None
+            self.entry_cost_quote = 0.0
+        try:
+            self.limits.on_trade_closed(int(time.time()), pnl)
+        except Exception:
+            self.kill_switch.pause_entries()
+            raise
+        self.logger.log(
+            "EXIT", {"alasan": reason, "harga": outcome.avg_price,
+                     "qty": outcome.filled_qty, "pnl": pnl},
+            pair=self.params.pair, position_id=position.position_id,
+        )
+
+    def _refresh_recovered_inventory(self):
+        rows = [row for row in self.repo.fetch_open_positions() if row["pair"] == self.params.pair]
+        if len(rows) > 1:
+            raise ValueError("multiple positions require manual recovery")
+        if not rows:
+            self.tracker = None
+            self.entry_cost_quote = 0.0
+            snapshot = self.pair_state()
+            snapshot.position_id = snapshot.position_entry = snapshot.position_qty = None
+            snapshot.position_sl = snapshot.position_r = None
+            return
+        old = self.tracker
+        self._restore_position(rows[0])
+        if old is not None and old.position.position_id == self.tracker.position.position_id:
+            self.tracker.position.bars_held = old.position.bars_held
+            self.tracker.position.highest_close = old.position.highest_close

@@ -7,6 +7,7 @@ entry bila spread melebihi ambang atau likuiditas sisi jual di dekat
 harga tidak cukup menampung order tanpa slippage besar.
 """
 
+import math
 from dataclasses import dataclass
 
 from smcbot.settings.schema import RiskSettings
@@ -35,7 +36,7 @@ def _parse_levels(levels) -> list[tuple[float, float]]:
             qty = float(level[1])
         except (TypeError, ValueError, IndexError, KeyError) as exc:
             raise DepthInvalid("level depth tidak valid") from exc
-        if price <= 0 or qty < 0:
+        if not all(math.isfinite(v) for v in (price, qty)) or price <= 0 or qty < 0:
             raise DepthInvalid("nilai depth tidak valid")
         out.append((price, qty))
     return out
@@ -54,10 +55,18 @@ def periksa_guard_entry(
       order_value_idr * min_depth_multiple.
     Guard yang None dilewati. Depth rusak memunculkan DepthInvalid.
     """
+    if not isinstance(depth, dict):
+        raise DepthInvalid("depth bukan mapping")
+    if not math.isfinite(order_value_idr) or order_value_idr <= 0:
+        raise DepthInvalid("order value tidak valid")
     buys = _parse_levels(depth.get("buy"))
     sells = _parse_levels(depth.get("sell"))
     if not buys or not sells:
         raise DepthInvalid("orderbook kosong")
+    if any(buys[i][0] > buys[i - 1][0] for i in range(1, len(buys))):
+        raise DepthInvalid("bid tidak terurut")
+    if any(sells[i][0] < sells[i - 1][0] for i in range(1, len(sells))):
+        raise DepthInvalid("ask tidak terurut")
     best_bid = buys[0][0]
     best_ask = sells[0][0]
     if best_ask < best_bid:
@@ -71,6 +80,8 @@ def periksa_guard_entry(
         batas_harga = best_ask * (1 + risk.depth_window_pct / 100)
         likuiditas = sum(p * q for p, q in sells if p <= batas_harga)
         kebutuhan = order_value_idr * risk.min_depth_multiple
+        if not all(math.isfinite(v) for v in (likuiditas, kebutuhan)):
+            raise DepthInvalid("overflow depth")
         if likuiditas < kebutuhan:
             return HasilGuard(
                 False,

@@ -19,8 +19,10 @@ class SizingResult:
 
 
 def floor_to_increment(value: float, increment: float) -> float:
-    if increment <= 0:
+    if not all(math.isfinite(v) for v in (value, increment)) or value < 0 or increment <= 0:
         raise ValueError("increment harus positif")
+    if not math.isfinite(value / increment):
+        raise ValueError("rasio increment overflow")
     steps = math.floor(value / increment + 1e-9)
     return round(steps * increment, 12)
 
@@ -36,6 +38,12 @@ def compute_position_size(
     min_quote: float,
     fee_buy_pct: float,
 ) -> SizingResult:
+    values = (equity, risk_pct, entry_price, stop_price, balance_quote,
+              qty_increment, min_qty, min_quote, fee_buy_pct)
+    if not all(math.isfinite(v) for v in values):
+        raise SizingRejected("input_tidak_finite")
+    if qty_increment <= 0 or min_qty < 0 or min_quote < 0 or fee_buy_pct < 0:
+        raise SizingRejected("parameter_sizing_tidak_valid")
     if equity <= 0:
         raise SizingRejected("ekuitas_tidak_positif")
     if not (0 < risk_pct <= 100):
@@ -53,12 +61,25 @@ def compute_position_size(
     if quantity > max_affordable:
         quantity = max_affordable
         capped = True
-    quantity = floor_to_increment(quantity, qty_increment)
+    if not math.isfinite(quantity):
+        raise SizingRejected("overflow_sizing")
+    try:
+        quantity = floor_to_increment(quantity, qty_increment)
+    except (ValueError, OverflowError) as exc:
+        raise SizingRejected("increment_overflow") from exc
+    if quantity <= 0:
+        raise SizingRejected("quantity_nol")
+    if (quantity * entry_price * fee_factor > balance_quote * (1 + 1e-12)
+            or quantity * per_unit_risk > risk_target * (1 + 1e-12)):
+        raise SizingRejected("rounding_melebihi_budget")
     if quantity < min_qty:
         raise SizingRejected("di_bawah_minimum_koin")
     if quantity * entry_price < min_quote:
         raise SizingRejected("di_bawah_minimum_idr")
     risk_effective = quantity * per_unit_risk
+    if not all(math.isfinite(v) for v in (risk_target, risk_effective,
+                                          quantity * entry_price * fee_factor)):
+        raise SizingRejected("overflow_sizing")
     return SizingResult(
         quantity=quantity,
         quote_cost=quantity * entry_price * fee_factor,
