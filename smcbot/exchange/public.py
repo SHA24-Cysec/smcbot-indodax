@@ -1,4 +1,5 @@
 import math
+import re
 from typing import Any
 
 import httpx
@@ -8,6 +9,8 @@ from smcbot.exchange.errors import ApiHttpError, ApiValidationError
 PUBLIC_BASE_URL = "https://indodax.com"
 
 CANDLE_FIELDS = ("Time", "Open", "High", "Low", "Close", "Volume")
+
+PRICE_KEY_PATTERN = re.compile(r"^[a-z0-9]+_?idr$")
 
 
 def _ensure_finite_number(value: Any, field: str) -> float:
@@ -84,10 +87,26 @@ class PublicClient:
         }
 
     async def summaries(self) -> dict[str, dict]:
+        tickers, _prices = await self.summaries_lengkap()
+        return tickers
+
+    async def summaries_lengkap(self) -> tuple[dict[str, dict], dict[str, float]]:
         data = await self._get_json("/api/summaries")
         if not isinstance(data, dict) or not isinstance(data.get("tickers"), dict):
             raise ApiValidationError("respons summaries tidak dikenal")
-        return data["tickers"]
+        raw_prices = data.get("prices_24h")
+        prices: dict[str, float] = {}
+        if isinstance(raw_prices, dict):
+            for pair, value in raw_prices.items():
+                if not isinstance(pair, str) or PRICE_KEY_PATTERN.fullmatch(pair) is None:
+                    continue
+                try:
+                    harga = _ensure_finite_number(value, f"prices_24h.{pair}")
+                except ApiValidationError:
+                    continue
+                if harga > 0:
+                    prices[pair] = harga
+        return data["tickers"], prices
 
     async def ticker(self, pair_id: str) -> dict:
         data = await self._get_json(f"/api/ticker/{pair_id}")

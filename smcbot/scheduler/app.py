@@ -9,7 +9,8 @@ from smcbot.exchange.errors import ApiValidationError
 from smcbot.exchange.pairs import PairRegistry
 from smcbot.exchange.private import PrivateClient
 from smcbot.exchange.public import PublicClient
-from smcbot.exchange.scanner import pilih_pair_otomatis
+from smcbot.exchange.pump import HasilScan, MetrikPump, PumpDetector
+from smcbot.exchange.ratelimit import RateLimiter
 from smcbot.execution.paper import PaperExecution
 from smcbot.execution.reconcile import reconcile_startup
 from smcbot.execution.watchdog import (
@@ -30,6 +31,8 @@ from smcbot.smc.engine import SmcEngine
 from smcbot.store.repository import Repository
 
 PAPER_BALANCE_KEY = "paper_balance_idr"
+START_WORKER_PER_SEC = 1.0
+LIMITER_START_WORKER = "pump:start"
 
 
 class BotApp:
@@ -64,6 +67,13 @@ class BotApp:
         self.worker_tasks: dict[str, asyncio.Task] = {}
         self.manual_pairs: set[str] = set()
         self.entry_slots = EntrySlots()
+        self.pump: PumpDetector | None = None
+        self._metrik_pump: dict[str, MetrikPump] = {}
+        self._antrean_start: asyncio.Queue[str] = asyncio.Queue()
+        self._antrean_isi: set[str] = set()
+        self._limiter_start = RateLimiter()
+        self._gain24_dilaporkan = False
+        self._alasan_data_terakhir: tuple[tuple[str, str], ...] = ()
         self._hari_pnl = day_key_wib(int(self.state.started_at))
 
     def _pairs_aktif(self) -> list[str]:
@@ -134,6 +144,7 @@ class BotApp:
             )
             return
         self.state.pairs.pop(pair, None)
+        self._metrik_pump.pop(pair, None)
         self.logger.log("SCAN", {"pair": pair, "aksi": "dilepas", "alasan": alasan}, pair=pair)
 
     async def _pilih_pair_awal(self) -> dict[str, PairSettings]:
@@ -142,21 +153,22 @@ class BotApp:
         }
         self.manual_pairs = set(pair_cfgs)
         if self.settings.scanner.enabled:
-            tickers = await self.public.summaries()
-            terpilih = pilih_pair_otomatis(tickers, self.registry, self.settings.scanner)
-            for pair, _vol in terpilih:
-                if pair not in pair_cfgs:
-                    pair_cfgs[pair] = PairSettings(
-                        pair=pair, timeframe=self.settings.scanner.timeframe
-                    )
+            self.pump = PumpDetector(self.settings.scanner)
             self.logger.log(
                 "SCAN",
                 {
-                    "aksi": "pemindaian_awal",
-                    "terpilih": [
-                        {"pair": pair, "vol_idr_24j": vol} for pair, vol in terpilih
-                    ],
-                    "stablecoin_dikecualikan": self.settings.scanner.exclude_coins,
+                    "aksi": "detektor_pump_aktif",
+                    "jendela_menit": self.settings.scanner.pump_window_minutes,
+                    "interval_detik": self.settings.scanner.scan_interval_seconds,
+                    "min_gain_pct": self.settings.scanner.pump_min_gain_pct,
+                    "min_volume_multiple": self.settings.scanner.pump_min_volume_multiple,
+                    "max_gain_24j_pct": self.settings.scanner.pump_max_gain_24h_pct,
+                    "min_volume_idr_24j": self.settings.scanner.min_volume_idr_24h,
+                    "start_concurrency": self.settings.scanner.pump_start_concurrency,
+                    "catatan": (
+                        "warmup: belum ada deteksi sampai jendela terisi; jumlah pair "
+                        "hasil deteksi tidak dibatasi, start worker dibatasi laju"
+                    ),
                 },
             )
         for row in self.repo.fetch_open_positions():
@@ -233,7 +245,20 @@ class BotApp:
                     pair=pair,
                 )
         if not self.workers:
-            raise ApiValidationError("tiada pair valid untuk dipantau setelah pemindaian")
+            if self.settings.scanner.enabled and not self.manual_pairs:
+                self.logger.log(
+                    "SCAN",
+                    {
+                        "aksi": "menunggu_deteksi_pump",
+                        "pair_aktif": 0,
+                        "alasan": "scanner pump aktif tanpa pair manual",
+                    },
+                    level="WARNING",
+                )
+            else:
+                raise ApiValidationError(
+                    "tiada pair valid untuk dipantau setelah pemindaian"
+                )
         if self.settings.mode == "live":
             report = await reconcile_startup(
                 self.private, self.repo, self.logger, self._pairs_aktif()
@@ -317,9 +342,130 @@ class BotApp:
             self._hari_pnl = hari
             self.state.pnl_today = 0.0
 
+    def _tandai_koneksi_scan(self, ok: bool) -> None:
+        if self.workers:
+            return
+        self.state.connected = ok
+
+    def _pair_terlindungi(self) -> set[str]:
+        terlindungi = set(self.manual_pairs)
+        for pair in self.workers:
+            snapshot = self.state.pairs.get(pair)
+            if snapshot is not None and snapshot.position_qty:
+                terlindungi.add(pair)
+        return terlindungi
+
+    def _catat_metrik(self, metrik: MetrikPump) -> None:
+        snapshot = self.state.pair(metrik.pair)
+        snapshot.pump_gain_pct = metrik.gain_window_pct
+        snapshot.pump_volume_multiple = metrik.volume_multiple
+        snapshot.change_24h_pct = metrik.gain_24h_pct
+
+    def _antrekan_start(self, metrik: MetrikPump) -> None:
+        if metrik.pair in self.workers or metrik.pair in self._antrean_isi:
+            return
+        self._antrean_isi.add(metrik.pair)
+        self._metrik_pump[metrik.pair] = metrik
+        self._antrean_start.put_nowait(metrik.pair)
+
+    def _catat_dilewati(self, dilewati: list[dict]) -> None:
+        ringkas = tuple(sorted({(str(d.get("alasan")), str(d.get("pair"))) for d in dilewati}))
+        if ringkas == self._alasan_data_terakhir:
+            return
+        self._alasan_data_terakhir = ringkas
+        self.logger.log(
+            "SCAN",
+            {
+                "aksi": "data_tidak_valid_dilewati",
+                "jumlah": len(dilewati),
+                "contoh": dilewati[:10],
+            },
+            level="WARNING",
+        )
+
+    def _log_hasil_scan(self, hasil: HasilScan) -> None:
+        if hasil.warmup_event_baru:
+            self.logger.log(
+                "SCAN",
+                {
+                    "aksi": "warmup_deteksi_pump",
+                    "jendela_menit": self.settings.scanner.pump_window_minutes,
+                    "alasan": "jendela snapshot belum terisi penuh",
+                },
+            )
+        if hasil.warmup:
+            return
+        if hasil.dilewati:
+            self._catat_dilewati(hasil.dilewati)
+        if hasil.gain_24h_tidak_tersedia and not self._gain24_dilaporkan:
+            self._gain24_dilaporkan = True
+            self.logger.log(
+                "SCAN",
+                {
+                    "aksi": "gain_24j_tidak_tersedia",
+                    "pair": hasil.gain_24h_tidak_tersedia,
+                    "catatan": "filter pump_max_gain_24h_pct dilewati untuk pair tanpa prices_24h",
+                },
+                level="WARNING",
+            )
+        for metrik in hasil.terdeteksi:
+            self._antrekan_start(metrik)
+
+    async def _start_worker_dari_antrean(self, pair: str) -> None:
+        await self._limiter_start.acquire(LIMITER_START_WORKER, START_WORKER_PER_SEC, 1.0)
+        try:
+            cfg = PairSettings(pair=pair, timeframe=self.settings.scanner.timeframe)
+            self._buat_worker(cfg)
+            self._mulai_worker(pair)
+            metrik = self._metrik_pump.get(pair)
+            self.logger.log(
+                "SCAN",
+                {
+                    "pair": pair,
+                    "aksi": "ditambah",
+                    "alasan": "pump_terdeteksi",
+                    "gain_window_pct": None if metrik is None else round(metrik.gain_window_pct, 2),
+                    "volume_multiple": None
+                    if metrik is None
+                    else round(metrik.volume_multiple, 2),
+                    "vol_idr_24j": None if metrik is None else metrik.vol_idr_24h,
+                    "gain_24h_pct": None
+                    if metrik is None or metrik.gain_24h_pct is None
+                    else round(metrik.gain_24h_pct, 2),
+                },
+                pair=pair,
+            )
+        except Exception as exc:
+            self._metrik_pump.pop(pair, None)
+            self.workers.pop(pair, None)
+            self.pair_configs.pop(pair, None)
+            self.worker_stops.pop(pair, None)
+            self.logger.log(
+                "API_ERROR",
+                {"pair_dilewati": pair, "error": str(exc)},
+                level="WARNING",
+                pair=pair,
+            )
+
+    async def _worker_start_loop(self) -> None:
+        while True:
+            pair = await self._antrean_start.get()
+            try:
+                await self._start_worker_dari_antrean(pair)
+            except Exception as exc:
+                self.logger.log(
+                    "API_ERROR",
+                    {"start_worker": f"{type(exc).__name__}: {exc}", "pair": pair},
+                    level="ERROR",
+                    pair=pair,
+                )
+            finally:
+                self._antrean_isi.discard(pair)
+                self._antrean_start.task_done()
+
     async def _scanner_loop(self) -> None:
         scanner = self.settings.scanner
-        interval = scanner.refresh_minutes * 60.0
+        interval = float(scanner.scan_interval_seconds)
         while not self.stop_event.is_set():
             try:
                 await asyncio.wait_for(self.stop_event.wait(), timeout=interval)
@@ -327,39 +473,39 @@ class BotApp:
             except TimeoutError:
                 pass
             try:
-                tickers = await self.public.summaries()
+                tickers, prices_24h = await self.public.summaries_lengkap()
             except Exception as exc:
+                self._tandai_koneksi_scan(False)
                 self.logger.log("API_ERROR", {"scanner": str(exc)}, level="WARNING")
                 continue
-            terpilih = pilih_pair_otomatis(tickers, self.registry, scanner)
-            target = {pair for pair, _ in terpilih}
-            for pair, vol in terpilih:
-                if pair in self.workers:
+            self._tandai_koneksi_scan(True)
+            if self.pump is None:
+                continue
+            try:
+                hasil = self.pump.scan(
+                    now=time.time(),
+                    tickers=tickers,
+                    prices_24h=prices_24h,
+                    registry=self.registry,
+                    dipantau={p for p in self.workers if p not in self.manual_pairs},
+                    terlindungi=self._pair_terlindungi(),
+                )
+            except Exception as exc:
+                self.logger.log(
+                    "API_ERROR",
+                    {"scanner_detektor": f"{type(exc).__name__}: {exc}"},
+                    level="ERROR",
+                )
+                continue
+            self._log_hasil_scan(hasil)
+            for metrik in hasil.terdeteksi:
+                self._catat_metrik(metrik)
+            for metrik in hasil.dipertahankan.values():
+                self._catat_metrik(metrik)
+            for pair, alasan in hasil.dilepas:
+                if pair in self.manual_pairs or pair not in self.workers:
                     continue
-                try:
-                    cfg = PairSettings(pair=pair, timeframe=scanner.timeframe)
-                    self._buat_worker(cfg)
-                    self._mulai_worker(pair)
-                    self.logger.log(
-                        "SCAN",
-                        {"pair": pair, "aksi": "ditambah", "vol_idr_24j": vol},
-                        pair=pair,
-                    )
-                except Exception as exc:
-                    self.logger.log(
-                        "API_ERROR",
-                        {"pair_dilewati": pair, "error": str(exc)},
-                        level="WARNING",
-                        pair=pair,
-                    )
-            dipertahankan = target | self.manual_pairs
-            for pair in list(self.workers):
-                if pair in dipertahankan:
-                    continue
-                snapshot = self.state.pairs.get(pair)
-                if snapshot is not None and snapshot.position_qty:
-                    continue
-                await self._hentikan_worker(pair, "keluar_dari_top_volume")
+                await self._hentikan_worker(pair, alasan)
 
     async def _dashboard_task(self) -> None:
         try:
@@ -450,6 +596,10 @@ class BotApp:
         )
         if self.settings.scanner.enabled:
             tasks.append(asyncio.create_task(self._scanner_loop(), name="scanner"))
+            tasks.extend(
+                asyncio.create_task(self._worker_start_loop(), name=f"start-worker-{i}")
+                for i in range(self.settings.scanner.pump_start_concurrency)
+            )
         if (
             self.settings.mode == "live"
             and self.settings.execution.deadman_switch_enabled

@@ -44,9 +44,15 @@ total.
   atau market, idempotensi client_order_id, reconcile saat startup,
   watchdog heartbeat, deadman emulasi klien opsional, Telegram opsional.
 - Multi pair async dengan state per pair, circuit breaker, retry backoff.
-- Scanner multi coin otomatis opsional: memilih top N pair IDR berdasarkan
-  volume 24 jam, stablecoin dikecualikan, pemindaian ulang berkala, pair
-  dengan posisi terbuka tidak pernah dilepas.
+- Scanner deteksi pump otomatis opsional: memantau seluruh pair IDR tiap
+  `scan_interval_seconds` dan memulai worker untuk pair yang sedang pump
+  (gain jendela, kelipatan volume, volume 24 jam, dan batas gain 24 jam).
+  Jumlah pair hasil deteksi tidak dibatasi; pengamannya adalah laju start
+  worker (`pump_start_concurrency` + limiter) dan seluruh guard risiko yang
+  sudah ada (risk manager, spread/kedalaman, batas posisi). Stablecoin,
+  pair maintenance/suspended, `exclude_coins`, dan `exclude_pairs`
+  dikecualikan; pair manual dan pair dengan posisi terbuka tidak pernah
+  dilepas.
 - Penyimpanan SQLite WAL dan JSONL terpisah total antara paper dan live,
   event terstruktur dengan redaksi secret, statistik win rate, profit
   factor, expectancy, max drawdown, PnL per pair.
@@ -60,6 +66,81 @@ total.
 - Guard pra-entry spread dan kedalaman orderbook (`risk.max_spread_pct`,
   `risk.min_depth_multiple`): entry dibatalkan di pasar tipis atau spread
   lebar, gagal ambil orderbook berarti batal entry.
+
+## Scanner deteksi pump
+
+`scanner.enabled: true` mengubah sumber watchlist dari daftar manual menjadi
+deteksi otomatis koin yang sedang pump. Bot tidak lagi memilih "top N volume
+24 jam"; tidak ada batas jumlah pair yang boleh terdeteksi.
+
+Alur satu siklus (tiap `scan_interval_seconds`, default 60 detik):
+
+1. Satu request `GET /api/summaries` (berisi `tickers` dan `prices_24h`).
+2. Snapshot `(waktu, last, vol_idr)` per pair disimpan di memori; snapshot
+   yang lebih tua dari jendela + margin dibuang. Tidak ada data yang ditulis
+   ke disk.
+3. Untuk setiap pair dihitung:
+   - `gain_window_pct` = last sekarang vs last pada snapshot paling dekat
+     dengan awal jendela (`pump_window_minutes`).
+   - `volume_multiple` = `(vol_idr_now - vol_idr_awal)` /
+     `(vol_idr_now / (1440 / pump_window_minutes))`.
+   - `gain_24h_pct` = last vs `prices_24h[pair]`.
+4. Pair lolos bila SEMUA syarat terpenuhi: `gain_window_pct >=
+   pump_min_gain_pct`, `volume_multiple >= pump_min_volume_multiple`,
+   `vol_idr` 24 jam `>= min_volume_idr_24h`, `gain_24h_pct <=
+   pump_max_gain_24h_pct` (tidak mengejar pump yang sudah habis), bukan
+   stablecoin/`exclude_coins`/`exclude_pairs`, bukan maintenance/market
+   suspended, dan pair ber-quote IDR.
+5. Pair lolos masuk antrean start worker; `pump_start_concurrency` konsumen
+   mengambil antrean dan limiter lokal membatasi maksimal 1 start per detik.
+   Worker baru langsung memakai pipeline yang sudah ada (risk manager, guard
+   spread/kedalaman, batas posisi, sizing) tanpa pelonggaran apa pun.
+
+Warmup dan pelepasan:
+
+- Sebelum jendela terisi penuh sejak startup tidak ada deteksi (event
+  `SCAN` `warmup_deteksi_pump` dicatat sekali). Startup valid dengan nol
+  worker bila `scanner.enabled: true` walau `pairs` kosong;
+  `/api/summaries` tetap membuktikan koneksi bursa.
+- Pair hasil deteksi dilepas hanya jika `gain_window_pct <
+  pump_min_gain_pct / 2` selama `pump_release_after_scans` siklus
+  berturut-turut DAN tidak ada posisi terbuka. Pair manual dan pair dengan
+  posisi terbuka tidak pernah dilepas.
+- Setelah dilepas, pair masuk cooldown `pump_cooldown_minutes` agar tidak
+  bolak-balik start/stop.
+- Dashboard (hanya baca) menampilkan `Gain%` (gain jendela) dan `VolX`
+  (kelipatan volume) untuk pair yang terpantau, dan judul watchlist tetap
+  menampilkan jumlah pair.
+
+Keterbatasan yang perlu diketahui (tidak disembunyikan):
+
+- `vol_idr` bursa adalah volume rolling 24 jam, sehingga volume jendela =
+  selisih `vol_idr` awal dan akhir bisa **bias rendah** saat transaksi lama
+  keluar jendela. Ambang `pump_min_volume_multiple` karena itu dibuat
+  longgar; treat deteksi sebagai heuristik, bukan bukti akumulasi.
+- Angka dari bursa dipakai apa adanya: nilai non-finite, negatif, atau nol
+  dibuang dan dicatat (`SCAN` `data_tidak_valid_dilewati`), bukan membuat
+  bot berhenti.
+- Bila `prices_24h` tidak memuat sebuah pair, filter
+  `pump_max_gain_24h_pct` dilewati untuk pair itu dan dicatat di log
+  (`gain_24j_tidak_tersedia`).
+- Deteksi memakai harga `last` tiap siklus, bukan candle tertutup; strategi
+  entry tetap hanya memakai candle tertutup seperti sebelumnya.
+
+### Migrasi dari scanner top volume
+
+Kunci `scanner.top_n` dan `scanner.refresh_minutes` sudah **dihapus**.
+Config yang masih memuatnya ditolak saat startup dengan pesan migrasi
+(validasi ketat menolak kunci tak dikenal). Penggantinya:
+
+| Lama | Baru |
+| --- | --- |
+| `top_n` | tidak ada; jumlah pair hasil deteksi tidak dibatasi |
+| `refresh_minutes: N` | `scan_interval_seconds: N*60` (mis. 60 -> 3600) |
+| - | `pump_window_minutes`, `pump_min_gain_pct`, `pump_min_volume_multiple`, `pump_max_gain_24h_pct`, `pump_release_after_scans`, `pump_cooldown_minutes`, `pump_start_concurrency` |
+
+`min_volume_idr_24h`, `timeframe`, `exclude_coins`, `exclude_pairs` tetap
+sama. Contoh lengkap ada di `config/config.example.yaml`.
 
 ## Instalasi
 

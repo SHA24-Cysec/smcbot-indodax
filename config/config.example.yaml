@@ -46,33 +46,72 @@ pairs:
     override:
       risk_pct: 0.5
 
-# Scanner: pemilih pair otomatis dari volume 24 jam (multi-coin).
+# Scanner: deteksi otomatis koin yang sedang pump (multi-coin). Menggantikan
+# pemilihan top volume 24 jam. Jumlah pair hasil deteksi TIDAK dibatasi; yang
+# dibatasi adalah LAJU start worker (pump_start_concurrency) dan semua pair
+# tetap lewat risk manager, guard spread/kedalaman, dan batas posisi yang ada.
 scanner:
-  # true = bot otomatis memindai & memantau top pair IDR; pair manual
-  # (pairs.enabled) tak pernah dilepas, pair hasil scan dilepas saat keluar
-  # top kecuali ada posisi terbuka. Default schema false; contoh true.
+  # true = bot memantau harga seluruh pair IDR tiap scan_interval_seconds dan
+  # memulai worker untuk pair yang terdeteksi pump. Bila true, pairs manual
+  # boleh kosong (startup valid tanpa worker sampai ada pump terdeteksi).
+  # Default schema false; contoh true.
   enabled: true
-  # Banyak pair teratas yang dipantau (int 1-20; default schema 10, contoh
-  # 15). Terlalu tinggi = beban API/CPU naik.
-  top_n: 15
+  # Interval siklus pemindaian (detik; int 15-3600; default 60). Tiap siklus:
+  # satu request /api/summaries + simpan snapshot harga/volume per pair.
+  # Kecil = deteksi lebih cepat tapi boros kuota API.
+  scan_interval_seconds: 60
+  # Jendela pengukuran gain (menit; int 1-1440; default 15; wajib minimal 2x
+  # scan_interval_seconds). Gain jendela = last sekarang vs last pada snapshot
+  # paling dekat dengan awal jendela. Jendela lebih pendek = deteksi lebih
+  # dini tapi lebih bising.
+  pump_window_minutes: 15
+  # Ambang gain minimum dalam jendela, persen (float >0-100; default 3.0).
+  # Kecil = banyak false positive (biaya fee/slippage naik).
+  pump_min_gain_pct: 3.0
+  # Ambang kelipatan volume dalam jendela terhadap laju volume 24 jam
+  # (float >0-1000; default 3.0). CATATAN: vol_idr bursa adalah rolling 24
+  # jam, jadi volume jendela = selisih vol_idr awal-akhir BISA BIAS RENDAH
+  # saat transaksi lama keluar jendela; ambang ini sengaja dibuat longgar.
+  pump_min_volume_multiple: 3.0
+  # Batas atas gain 24 jam pair agar tidak mengejar pump yang sudah habis,
+  # persen (float 0-1000; default 30.0). Pair dengan gain 24 jam di atas
+  # ambang ini ditolak. Filter dilewati (dan dicatat di log) bila data
+  # prices_24h tidak tersedia untuk pair tersebut.
+  pump_max_gain_24h_pct: 30.0
   # Volume 24 jam minimum pair (IDR; float >=0; default 1.000.000.000).
   # Terlalu rendah = pair tidak likuid ikut terpantau (risiko slippage).
   min_volume_idr_24h: 1000000000
-  # Timeframe candle pair hasil scan (menit; pilihan sama pairs; default
+  # Timeframe candle pair hasil deteksi (menit; pilihan sama pairs; default
   # "15").
   timeframe: "15"
-  # Interval pemindaian ulang (menit; int 5-1440; default 60). Kecil = boros
-  # kuota API; besar = pair baru terlambat terdeteksi.
-  refresh_minutes: 60
-  # Base coin yang dikecualikan dari scan (list string; otomatis lowercase;
-  # default daftar stablecoin). Pair stablecoin tidak layak ditradingkan.
+  # Jumlah siklus berturut-turut gain jendela < pump_min_gain_pct/2 sebelum
+  # pair hasil deteksi dilepas (int 1-1000; default 5). Histeresis: mencegah
+  # pair bolak-balik ditambah/dilepas. Pair dengan posisi terbuka dan pair
+  # manual tidak pernah dilepas.
+  pump_release_after_scans: 5
+  # Cooldown setelah pair dilepas sebelum boleh dideteksi lagi (menit; int
+  # 0-1440; default 30; 0 = tanpa cooldown).
+  pump_cooldown_minutes: 30
+  # Jumlah worker yang boleh dimulai bersamaan per siklus scan (int 1-50;
+  # default 3). Ini pengaman LAJU, bukan batas jumlah pair: pair lain yang
+  # terdeteksi di siklus sama menunggu antrean siklus berikutnya.
+  pump_start_concurrency: 3
+  # Base coin yang dikecualikan dari deteksi (list string; otomatis
+  # lowercase; default daftar stablecoin). Pair stablecoin tidak layak
+  # ditradingkan.
   exclude_coins:
     [usdt, usdc, usdp, usds, usde, usdd, usd1, dai, tusd, gusd, busd, fdusd,
      pyusd, rlusd, frax, lusd, susd, eurt, eurs, eurc, aeur, xsgd, xidr,
      idrt, idrx, bidr]
-  # ID pair yang dikecualikan persis dari scan (list; default [] = semua
-  # pair boleh terpilih).
+  # ID pair yang dikecualikan persis dari deteksi (list; default [] = semua
+  # pair boleh terdeteksi). Pair di sini juga tidak akan pernah dimulai
+  # scanner walau sedang pump.
   exclude_pairs: []
+  # KUNCI LAMA YANG DIHAPUS: top_n dan refresh_minutes. Config yang masih
+  # memuatnya akan DITOLAK saat startup dengan pesan migrasi. Ganti:
+  #   top_n            -> tidak ada pengganti; jumlah pair hasil deteksi
+  #                       tidak dibatasi (pengaman = pump_start_concurrency)
+  #   refresh_minutes  -> scan_interval_seconds (60 menit ~ 3600 detik)
 
 # Parameter engine SMC (port Pine Script "Smart Money Concepts [LuxAlgo]").
 # Salah set = sinyal, order block, dan SL berubah; backtest vs live harus

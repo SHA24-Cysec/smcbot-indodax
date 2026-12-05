@@ -88,21 +88,28 @@ async def startup_checks(settings: AppSettings, logger: EventLogger) -> int:
                     pair=pair_cfg.pair,
                 )
         if settings.scanner.enabled:
-            from smcbot.exchange.scanner import pilih_pair_otomatis
+            from smcbot.exchange.pump import sanitasi_summaries
 
-            tickers = await client.summaries()
-            terpilih = pilih_pair_otomatis(tickers, registry, settings.scanner)
-            batas = f"Rp{settings.scanner.min_volume_idr_24h:,.0f}".replace(",", ".")
+            tickers, prices_24h = await client.summaries_lengkap()
+            samples, _prices, dilewati = sanitasi_summaries(tickers, prices_24h)
+            scanner = settings.scanner
+            batas = f"Rp{scanner.min_volume_idr_24h:,.0f}".replace(",", ".")
             print(
-                f"Scanner otomatis: top {settings.scanner.top_n} volume IDR 24 jam, "
-                f"minimal {batas}"
+                "Scanner pump: gain >= "
+                f"{scanner.pump_min_gain_pct}% dalam {scanner.pump_window_minutes} menit, "
+                f"volume >= {scanner.pump_min_volume_multiple}x laju 24 jam, "
+                f"gain 24 jam <= {scanner.pump_max_gain_24h_pct}%, "
+                f"volume 24 jam >= {batas}"
             )
-            print(f"Stablecoin dikecualikan: {', '.join(settings.scanner.exclude_coins)}")
-            for pair, vol in terpilih:
-                vol_str = f"Rp{vol:,.0f}".replace(",", ".")
-                print(f"  {pair}: vol 24j {vol_str}")
-            if not terpilih:
-                print("  (tiada pair lolos saringan scanner)")
+            print(
+                f"Scan tiap {scanner.scan_interval_seconds} detik, warmup satu jendela "
+                f"({scanner.pump_window_minutes} menit) sebelum deteksi pertama; "
+                "jumlah pair hasil deteksi tidak dibatasi"
+            )
+            print(f"Stablecoin dikecualikan: {', '.join(scanner.exclude_coins)}")
+            print(
+                f"  {len(samples)} pair IDR terbaca, {len(dilewati)} baris data dilewati"
+            )
         logger.log(
             "STARTUP",
             {

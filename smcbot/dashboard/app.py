@@ -39,6 +39,12 @@ PUTIH = "#e8e8e8"
 ABU = "#9a9a9a"
 ABU_REDUP = "#666666"
 
+def warna_gain(nilai: float | None) -> str:
+    if nilai is None:
+        return ABU_REDUP
+    return HIJAU_TEKS if nilai > 0 else MERAH
+
+
 WARNA_EVENT = {
     "SIGNAL": f"bold {HIJAU}",
     "ORDER_SENT": CYAN,
@@ -297,9 +303,12 @@ class DashboardApp(App):
         table.add_column("Internal")
         table.add_column("Status")
         table.add_column("Sinyal")
+        table.add_column("Gain%", justify="right")
+        table.add_column("VolX", justify="right")
         for pair, ps in sorted(self.state.pairs.items()):
             swing = bias_label(ps.swing_bias)
             internal = bias_label(ps.internal_bias)
+            gain = format_pct(ps.pump_gain_pct)
             table.add_row(
                 Text(pair, style=f"bold {CYAN}"),
                 Text(label_timeframe(ps.timeframe), style=BIRU),
@@ -308,6 +317,8 @@ class DashboardApp(App):
                 Text(internal, style=warna_bias(internal)),
                 Text(ps.status, style=HIJAU_TEKS),
                 Text(ps.last_signal or "-", style=MAGENTA if ps.last_signal else ABU_REDUP),
+                Text(gain, style=warna_gain(ps.pump_gain_pct)),
+                Text(format_ratio(ps.pump_volume_multiple), style=warna_gain(ps.pump_gain_pct)),
             )
         return table
 

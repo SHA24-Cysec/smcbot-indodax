@@ -160,19 +160,51 @@ class TelegramSettings(StrictModel):
     chat_id: str | None = None
 
 
+KUNCI_SCANNER_LAMA = ("top_n", "refresh_minutes")
+
+
 class ScannerSettings(StrictModel):
     enabled: bool = False
-    top_n: int = Field(default=10, ge=1, le=20)
+    scan_interval_seconds: int = Field(default=60, ge=15, le=3600)
+    pump_window_minutes: int = Field(default=15, ge=1, le=1440)
+    pump_min_gain_pct: float = Field(default=3.0, gt=0.0, le=100.0)
+    pump_min_volume_multiple: float = Field(default=3.0, gt=0.0, le=1000.0)
+    pump_max_gain_24h_pct: float = Field(default=30.0, ge=0.0, le=1000.0)
     min_volume_idr_24h: float = Field(default=1_000_000_000.0, ge=0.0)
     timeframe: Literal["1", "5", "15", "30", "60", "240", "1D"] = "15"
-    refresh_minutes: int = Field(default=60, ge=5, le=1440)
+    pump_release_after_scans: int = Field(default=5, ge=1, le=1000)
+    pump_cooldown_minutes: int = Field(default=30, ge=0, le=1440)
+    pump_start_concurrency: int = Field(default=3, ge=1, le=50)
     exclude_coins: list[str] = Field(default_factory=lambda: list(STABLECOIN_DEFAULT))
     exclude_pairs: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _tolak_kunci_lama(cls, data: object) -> object:
+        if isinstance(data, dict):
+            lama = [k for k in KUNCI_SCANNER_LAMA if k in data]
+            if lama:
+                raise ValueError(
+                    f"kunci scanner {', '.join(sorted(lama))} sudah dihapus: watchlist "
+                    "otomatis berbasis top volume diganti deteksi pump. Hapus kunci itu "
+                    "lalu pakai scan_interval_seconds dan pump_window_minutes; lihat "
+                    "README bagian migrasi scanner"
+                )
+        return data
 
     @field_validator("exclude_coins", "exclude_pairs")
     @classmethod
     def _lowercase(cls, v: list[str]) -> list[str]:
         return [item.strip().lower() for item in v if item.strip()]
+
+    @model_validator(mode="after")
+    def _jendela_cukup_untuk_snapshot(self) -> "ScannerSettings":
+        if self.pump_window_minutes * 60 < 2 * self.scan_interval_seconds:
+            raise ValueError(
+                "pump_window_minutes terlalu pendek dibanding scan_interval_seconds: "
+                "jendela butuh minimal 2 siklus scan agar gain jendela terukur"
+            )
+        return self
 
 
 class PairOverride(StrictModel):
